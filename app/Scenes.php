@@ -17,6 +17,13 @@ final class Scenes {
         $cid=(string)($g['competition_id']??'');
         return ($cid!=='' && $cid!=='legacy')?$base.':'.$cid:$base;
     }
+    private static function matchesActiveKey(array $g,string $activeKey): bool {
+        if($activeKey==='')return false;
+        if($activeKey===self::key($g))return true;
+        $minute=0;if(($g['stage']??'')==='partida')$minute=$g['matches'][Game::currentIndex($g)]['minute'];
+        $legacyKey=$g['season'].':'.$g['round'].':'.$g['stage'].':'.$minute;
+        return $activeKey===$legacyKey;
+    }
     public static function eligible(array $g): array {
         if(!in_array($g['stage'],['treino','pre_jogo','partida','fim_semana'],true))return [];
         if($g['stage']==='partida') {
@@ -50,7 +57,7 @@ final class Scenes {
         $g['story_seed']??=bin2hex(random_bytes(16));$key=self::key($g);
         if(($g['stage']??'')==='pre_jogo' && class_exists('SquadStatus'))SquadStatus::materialize($g);
         if($g['stage']==='partida' && !MatchParticipation::canActOnField($g['matches'][Game::currentIndex($g)])){unset($g['active_situation']);return;}
-        if(($g['active_situation']['key']??'')===$key)return;
+        if(($g['active_situation']['key']??'')!=='' && self::matchesActiveKey($g,(string)$g['active_situation']['key']))return;
         $pool=self::eligible($g);
         if(!$pool && (!in_array($g['stage'],['treino','pre_jogo','partida','fim_semana'],true) || ($g['stage']==='partida' && empty(NarrativeContext::values($g)['on_field'])))){unset($g['active_situation']);return;}
         $selected=NarrativeSelection::select($g,$pool,self::catalog());$id=$selected['id'];
@@ -63,7 +70,7 @@ final class Scenes {
     }
     public static function current(array $g): ?array {
         if(($g['stage']??'')==='partida' && !MatchParticipation::canActOnField($g['matches'][Game::currentIndex($g)]))return null;
-        $active=$g['active_situation']??null;if(!$active || $active['key']!==self::key($g))return null;
+        $active=$g['active_situation']??null;if(!$active || !self::matchesActiveKey($g,(string)($active['key']??'')))return null;
         if($active['id']>=2000){
             $s=$active['snapshot']??(self::catalog()[$active['id']]??null);
             if(!$s)return null;

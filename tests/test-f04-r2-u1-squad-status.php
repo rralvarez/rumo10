@@ -469,24 +469,64 @@ $gSk2 = $gSk1;
 $gSk2['competition_id'] = 'copa-br';
 u1Check(Scenes::key($gSk1) !== Scenes::key($gSk2), 'U1-P04: Scenes::key distingue competições diferentes na mesma rodada');
 
-// Seção 8: Ordem cronológica de recentAverageRating entre múltiplas competições
+// Seção 8 / R1-P03: Ordem cronológica entre competições sequenciais (season_competitions)
 $gChrono = makeCareer('Flamengo-RJ', 'meia', 76, 209);
 $gChrono['official'] = true;
 $gChrono['season_competitions'] = ['comp-a', 'comp-b'];
-$gChrono['competition_id'] = 'comp-a';
-$gChrono['matches'] = [
-    ['round' => 1, 'home' => 'Flamengo-RJ', 'away' => 'A', 'status' => 'finalizada', 'stats' => ['minutes' => 90, 'rating' => 5.0]],
-    ['round' => 4, 'home' => 'Flamengo-RJ', 'away' => 'B', 'status' => 'finalizada', 'stats' => ['minutes' => 90, 'rating' => 8.0]],
-    ['round' => 5, 'home' => 'Flamengo-RJ', 'away' => 'C', 'status' => 'finalizada', 'stats' => ['minutes' => 90, 'rating' => 8.0]],
-];
+$gChrono['competition_id'] = 'comp-b';
 $gChrono['competitions'] = [
-    'comp-b' => ['matches' => [
-        ['round' => 2, 'home' => 'Flamengo-RJ', 'away' => 'D', 'status' => 'finalizada', 'stats' => ['minutes' => 90, 'rating' => 5.0]],
-        ['round' => 3, 'home' => 'Flamengo-RJ', 'away' => 'E', 'status' => 'finalizada', 'stats' => ['minutes' => 90, 'rating' => 8.0]],
+    'comp-a' => ['matches' => [
+        ['round' => 1, 'home' => 'Flamengo-RJ', 'away' => 'A', 'status' => 'finalizada', 'stats' => ['minutes' => 90, 'rating' => 5.0]],
+        ['round' => 2, 'home' => 'Flamengo-RJ', 'away' => 'B', 'status' => 'finalizada', 'stats' => ['minutes' => 90, 'rating' => 5.0]],
+        ['round' => 3, 'home' => 'Flamengo-RJ', 'away' => 'C', 'status' => 'finalizada', 'stats' => ['minutes' => 90, 'rating' => 5.0]],
     ]],
 ];
+$gChrono['matches'] = [
+    ['round' => 1, 'home' => 'Flamengo-RJ', 'away' => 'D', 'status' => 'finalizada', 'stats' => ['minutes' => 90, 'rating' => 8.0]],
+    ['round' => 2, 'home' => 'Flamengo-RJ', 'away' => 'E', 'status' => 'finalizada', 'stats' => ['minutes' => 90, 'rating' => 8.0]],
+    ['round' => 3, 'home' => 'Flamengo-RJ', 'away' => 'F', 'status' => 'finalizada', 'stats' => ['minutes' => 90, 'rating' => 8.0]],
+];
 $sChrono = SquadStatus::evaluate($gChrono);
-u1Check(($sChrono['signals']['recent_rating'] ?? 0) === 8.0, 'Seção 8: recentAverageRating ordena cronologicamente entre múltiplas competições (R3, R4, R5 = 8.0)');
+u1Check(($sChrono['signals']['recent_rating'] ?? 0) === 8.0, 'R1-P03: recentAverageRating respeita sequência cronológica entre competições (comp-b R1..R3 = 8.0)');
+
+// R1-P03: matchKey real de mata-mata (Competition::knockout usa tie e group)
+$kKo1 = SquadStatus::matchKey(['season' => 1, 'competition_id' => 'am-a1'], ['round' => 8, 'phase' => 'semi', 'group' => '1', 'tie' => 0, 'home' => 'A', 'away' => 'B']);
+$kKo2 = SquadStatus::matchKey(['season' => 1, 'competition_id' => 'am-a1'], ['round' => 8, 'phase' => 'semi', 'group' => '2', 'tie' => 1, 'home' => 'A', 'away' => 'B']);
+u1Check($kKo1 !== $kKo2, 'R1-P03: matchKey diferencia confrontos por tie e group de Competition::knockout');
+
+// R1-P01: Preservação de cena legada sem sufixo :competition_id quando competition_id já está definido
+$gLegKey = makeCareer('Flamengo-RJ', 'meia', 76, 210);
+$gLegKey['stage'] = 'pre_jogo';
+$gLegKey['competition_id'] = 'br-a';
+$gLegKey['active_situation'] = ['id' => 2350, 'key' => '1:1:pre_jogo:0', 'snapshot' => Scenes::catalog()[2350]];
+$curLegKey = Scenes::current($gLegKey);
+u1Check(is_array($curLegKey) && (int)$curLegKey['id'] === 2350, 'R1-P01: Scenes::current preserva active_situation legada sem sufixo de competição');
+Scenes::prepare($gLegKey);
+u1Check((int)($gLegKey['active_situation']['id'] ?? 0) === 2350, 'R1-P01: Scenes::prepare não sobrescreve active_situation legada');
+
+// R1-P02: Reconciliação de reserva utilizado (ON_FIELD/FULL_TIME/SUBSTITUTED_OUT/SENT_OFF com lineup=reserva)
+foreach ([MatchParticipation::STATE_ON_FIELD, MatchParticipation::STATE_FULL_TIME, MatchParticipation::STATE_SUBSTITUTED_OUT, MatchParticipation::STATE_SENT_OFF] as $subState) {
+    $gSubUsed = makeCareer('Flamengo-RJ', 'meia', 76, 211);
+    $sIdx = Game::currentIndex($gSubUsed);
+    $gSubUsed['matches'][$sIdx]['status'] = 'finalizada';
+    $gSubUsed['matches'][$sIdx]['lineup'] = 'reserva';
+    $gSubUsed['matches'][$sIdx]['participation_state'] = $subState;
+    $gSubUsed['matches'][$sIdx]['entry'] = 60;
+    $gSubUsed['matches'][$sIdx]['entered_on_field'] = true;
+    $recSub = SquadStatus::read($gSubUsed);
+    u1Check($recSub['decision'] === SquadStatus::DECISION_BENCH && $recSub['lineup'] === 'reserva' && $recSub['available'] === true && $recSub['related'] === true, "R1-P02: reserva utilizado ({$subState}) reconciliado como DECISION_BENCH sem ambiguidade");
+}
+
+// R1-P02: Validação semântica de snapshot (inconsistência decisão x flags/lineup/probabilidades)
+$validSnap = SquadStatus::evaluate(makeCareer('Flamengo-RJ', 'meia', 92, 212), null, ['roll_related' => 0.01, 'roll_starter' => 0.01]);
+$mkValid = $validSnap['match_key'];
+u1Check(SquadStatus::isValidSnapshot($validSnap, $mkValid) === true, 'R1-P02: snapshot íntegro aceito');
+$corrupt1 = $validSnap; $corrupt1['starter'] = false;
+u1Check(SquadStatus::isValidSnapshot($corrupt1, $mkValid) === false, 'R1-P02: snapshot com decision=starter e starter=false rejeitado');
+$corrupt2 = $validSnap; $corrupt2['lineup'] = 'reserva';
+u1Check(SquadStatus::isValidSnapshot($corrupt2, $mkValid) === false, 'R1-P02: snapshot com decision=starter e lineup=reserva rejeitado');
+$corrupt3 = $validSnap; $corrupt3['starter_probability'] = 1.5;
+u1Check(SquadStatus::isValidSnapshot($corrupt3, $mkValid) === false, 'R1-P02: snapshot com probabilidade fora de [0,1] rejeitado');
 
 echo "\n=======================================================\n";
 echo "RESULTADO R10-F04-R2-U1: {$passCount} PASS | {$failCount} FAIL\n";

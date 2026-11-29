@@ -179,7 +179,58 @@ try {
     $afterRollback = $repo2->load($acc);
     pdoU1Check($threwInvalid && $afterRollback['version'] === $verBeforeFail && ($afterRollback['matches'][$idx]['squad_status'] ?? null) === $storedStatus, 'Rollback preserva versão, squad_status e active_situation sem materialização parcial');
 
-    // 7. Transição pre_jogo -> partida via Repository::command e recarga via repo2
+    // 7. Rollback transacional real via Repository::$testPreResponseHook (após save/outbox/decisoes, antes de commit)
+    $acc2Query = $repo1->query('INSERT INTO rumo10_contas(email, senha_hash) VALUES(?, ?)', [
+        'u1-pdo-rb-' . bin2hex(random_bytes(4)) . '@example.invalid',
+        password_hash(bin2hex(random_bytes(16)), PASSWORD_DEFAULT),
+    ]);
+    $accRb = (int)$pdo1->lastInsertId();
+    $gRb = Game::create('PDO Rollback', 'Rio de Janeiro', 'RJ', 'meia', 'Flamengo-RJ');
+    $gRb['stage'] = 'treino';
+    $gRb['story_seed'] = hash('sha256', 'pdo-rb-seed');
+    $repo1->create($accRb, $gRb);
+
+    $rbKey = bin2hex(random_bytes(32));
+    $hookFired = false;
+    Repository::$testPreResponseHook = static function () use (&$hookFired): void {
+        $hookFired = true;
+        throw new RuntimeException('Falha injetada antes do commit');
+    };
+    $threwHook = false;
+    try {
+        $repo1->command($accRb, 'choice', ['option' => 0], $rbKey, 0);
+    } catch (RuntimeException) {
+        $threwHook = true;
+    } finally {
+        Repository::$testPreResponseHook = null;
+    }
+    $afterHook = $repo2->load($accRb);
+    $rbIdx = Game::currentIndex($afterHook);
+    $decCount = (int)$pdo2->query("SELECT COUNT(*) FROM rumo10_decisoes WHERE chave = " . $pdo2->quote($rbKey))->fetchColumn();
+    pdoU1Check(
+        $hookFired && $threwHook && $afterHook['stage'] === 'treino' && $afterHook['version'] === 0
+        && !isset($afterHook['matches'][$rbIdx]['squad_status']) && $decCount === 0,
+        'R1-P04: Rollback após save/outbox/decisoes desfaz integralmente squad_status, active_situation e rumo10_decisoes'
+    );
+
+    // 8. Concorrência efetiva entre duas conexões PDO (contenção real de lock SELECT ... FOR UPDATE)
+    $pdo1->beginTransaction();
+    $stmtLock = $pdo1->prepare('SELECT id FROM rumo10_contas WHERE id = ? FOR UPDATE');
+    $stmtLock->execute([$accRb]);
+    $pdo2->exec('SET SESSION innodb_lock_wait_timeout = 1');
+    $lockBlocked = false;
+    try {
+        $repo2->command($accRb, 'choice', ['option' => 0], bin2hex(random_bytes(32)), 0);
+    } catch (PDOException) {
+        $lockBlocked = true;
+    } finally {
+        if ($pdo1->inTransaction()) {
+            $pdo1->rollBack();
+        }
+    }
+    pdoU1Check($lockBlocked, 'R1-P04: Concorrência efetiva entre duas conexões serializa via FOR UPDATE sem escrita paralela');
+
+    // 9. Transição pre_jogo -> partida via Repository::command e recarga via repo2
     $cmdKey2 = bin2hex(random_bytes(32));
     $res2 = $repo1->command($acc, 'choice', ['option' => 0], $cmdKey2, $verBeforeFail);
     $loaded2 = $repo2->load($acc);

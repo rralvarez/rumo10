@@ -33,7 +33,8 @@ final class SquadStatus {
         $edition = (string)($m['edition'] ?? ($g['competition_edition'] ?? ''));
         $cid = (string)($m['competition'] ?? ($g['competition_id'] ?? 'legacy'));
         $phase = (string)($m['phase'] ?? ($m['stage'] ?? ($g['competition_phase'] ?? 'regular')));
-        $tie = (string)($m['tie_id'] ?? ($m['aggregate_id'] ?? ($m['leg'] ?? '')));
+        $group = (string)($m['group'] ?? '');
+        $tie = (string)($m['tie_id'] ?? ($m['tie'] ?? ($m['aggregate_id'] ?? ($m['leg'] ?? ''))));
         $round = (int)($m['round'] ?? ($g['round'] ?? 1));
         $home = (string)($m['home'] ?? '');
         $away = (string)($m['away'] ?? '');
@@ -41,6 +42,7 @@ final class SquadStatus {
             . ':e' . $edition
             . ':c' . $cid
             . ':p' . $phase
+            . ':g' . $group
             . ':t' . $tie
             . ':r' . $round
             . ':' . $home . '_vs_' . $away;
@@ -264,6 +266,9 @@ final class SquadStatus {
         if (($stored['match_key'] ?? '') !== $expectedMatchKey) {
             return false;
         }
+        if (!is_string($stored['hierarchy'] ?? null) || $stored['hierarchy'] === '') {
+            return false;
+        }
         $decision = $stored['decision'] ?? '';
         if (!is_string($decision) || !in_array($decision, self::VALID_DECISIONS, true)) {
             return false;
@@ -273,10 +278,49 @@ final class SquadStatus {
                 return false;
             }
         }
+        foreach (['related_probability', 'starter_probability', 'sub_probability'] as $probKey) {
+            if (!isset($stored[$probKey]) || !is_numeric($stored[$probKey])) {
+                return false;
+            }
+            $pv = (float)$stored[$probKey];
+            if ($pv < 0.0 || $pv > 1.0) {
+                return false;
+            }
+        }
         if (!is_array($stored['reasons'] ?? null) || !is_array($stored['signals'] ?? null)) {
             return false;
         }
-        return true;
+
+        $lineup = $stored['lineup'] ?? '';
+        $isLegacyAmbiguous = in_array('legacy_ambiguous_participation_preserved', $stored['reasons'], true);
+        if ($isLegacyAmbiguous) {
+            return $stored['starter'] === false
+                && $stored['bench'] === false
+                && $stored['related'] === false;
+        }
+
+        return match ($decision) {
+            self::DECISION_STARTER => $stored['starter'] === true
+                && $stored['bench'] === false
+                && $stored['related'] === true
+                && $stored['available'] === true
+                && $lineup === 'titular',
+            self::DECISION_BENCH => $stored['bench'] === true
+                && $stored['starter'] === false
+                && $stored['related'] === true
+                && $stored['available'] === true
+                && $lineup === 'reserva',
+            self::DECISION_SUSPENDED => $stored['starter'] === false
+                && $stored['bench'] === false
+                && $stored['related'] === false
+                && $stored['available'] === false
+                && $lineup === 'suspenso',
+            self::DECISION_NOT_SELECTED => $stored['starter'] === false
+                && $stored['bench'] === false
+                && $stored['related'] === false
+                && $lineup === 'não relacionado',
+            default => false,
+        };
     }
 
     /**
@@ -405,11 +449,18 @@ final class SquadStatus {
 
         $isSuspended = ($partState === 'SUSPENDED' || $lineup === 'suspenso');
         $isNotSelected = ($partState === 'NOT_SELECTED' || in_array($lineup, ['não relacionado', 'nao_relacionado'], true));
-        $isBench = ($partState === 'ON_BENCH' || in_array($lineup, ['reserva', 'banco'], true));
-        $isStarter = ($lineup === 'titular' || in_array($partState, ['STARTING', 'ON_FIELD', 'FULL_TIME', 'SUBSTITUTED_OUT', 'SENT_OFF'], true));
+        $isBenchLineup = in_array($lineup, ['reserva', 'banco'], true);
+        $isBench = ($partState === 'ON_BENCH' || $isBenchLineup);
+        // Reserva que entrou em campo (ON_FIELD/FULL_TIME/SUBSTITUTED_OUT/SENT_OFF) preserva condição inicial de reserva.
+        $isStarter = ($lineup === 'titular' || $partState === 'STARTING'
+            || (!$isBenchLineup && $partState !== 'ON_BENCH' && in_array($partState, ['ON_FIELD', 'FULL_TIME', 'SUBSTITUTED_OUT', 'SENT_OFF'], true)
+                && (int)($m['entry'] ?? 0) === 0 && empty($m['sub_in_recorded'])));
 
-        // Conflito ou ausência de evidência de escalação em save antigo: nunca presumir titularidade
-        if (($isBench && $isStarter) || (!$isSuspended && !$isNotSelected && !$isBench && !$isStarter)) {
+        // Conflito real (ex: titular marcado ON_BENCH, ou suspenso com outra condição) ou ausência total de evidência: não presumir titularidade
+        $realConflict = ($lineup === 'titular' && $partState === 'ON_BENCH')
+            || ($isSuspended && ($isBench || $isStarter || $isNotSelected))
+            || ($isNotSelected && ($isBench || $isStarter));
+        if ($realConflict || (!$isSuspended && !$isNotSelected && !$isBench && !$isStarter)) {
             $res = self::buildResult(
                 $matchKey,
                 'Legado preservado',
@@ -556,6 +607,10 @@ final class SquadStatus {
         if (!class_exists('Competition') || empty($g['matches'])) {
             return null;
         }
+        $compOrder = [];
+        foreach (($g['season_competitions'] ?? []) as $pos => $cid) {
+            $compOrder[(string)$cid] = (int)$pos;
+        }
         $played = [];
         $idx = 0;
         foreach (Competition::playerMatches($g) as $m) {
@@ -565,7 +620,9 @@ final class SquadStatus {
                 && is_numeric($m['stats']['rating'] ?? null)
                 && (float)$m['stats']['rating'] > 0
             ) {
+                $cid = (string)($m['competition'] ?? ($g['competition_id'] ?? 'legacy'));
                 $played[] = [
+                    'comp_order' => $compOrder[$cid] ?? 999,
                     'round' => (int)($m['round'] ?? 0),
                     'order' => $idx,
                     'rating' => (float)$m['stats']['rating'],
@@ -576,7 +633,7 @@ final class SquadStatus {
         if (!$played) {
             return null;
         }
-        usort($played, static fn(array $a, array $b): int => ($a['round'] <=> $b['round']) ?: ($a['order'] <=> $b['order']));
+        usort($played, static fn(array $a, array $b): int => ($a['comp_order'] <=> $b['comp_order']) ?: ($a['round'] <=> $b['round']) ?: ($a['order'] <=> $b['order']));
         $last = array_slice($played, -3);
         $sum = array_sum(array_column($last, 'rating'));
         return round($sum / count($last), 2);
