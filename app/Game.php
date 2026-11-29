@@ -137,8 +137,17 @@ final class Game {
                 $m=$g['matches'][self::currentIndex($g)];
                 if(!MatchParticipation::canActOnField($m)) throw new InvalidArgumentException('Você não está em campo.');
             }
-            $o=$choices[$n];$probabilityTrace=ActionResolution::trace($g,$o);$roll=Probability::roll($probabilityTrace['chance'],$rng); $effects=self::effects($o['effects'],$roll,$g,$o);
             $s=self::situation($g);
+            if($g['stage']==='partida' && in_array($s['id']??0,[MatchPenalty::SITUATION_REQUEST,MatchPenalty::SITUATION_KICK],true)) {
+                $i=self::currentIndex($g); $m=&$g['matches'][$i];
+                if(MatchPenalty::isTeamOccurrenceResolved($m)) {
+                    unset($m['active_match_penalty']);
+                    $g['feedback']=['text'=>'Ocorrência de pênalti já resolvida anteriormente; estado preservado.','effects'=>[],'situation'=>$s['id']??0,'option'=>$n,'rules'=>Rules::VERSION];
+                    $g['version']++;
+                    return $g;
+                }
+            }
+            $o=$choices[$n];$probabilityTrace=ActionResolution::trace($g,$o);$roll=Probability::roll($probabilityTrace['chance'],$rng); $effects=self::effects($o['effects'],$roll,$g,$o);
             Scenes::remember($g,$s);
             $outcome=isset($o['success_text'],$o['failure_text'])?NarrativeCatalog::outcome($o,$roll):($roll['success']?'a intenção deu certo.':'a intenção não teve o efeito esperado.');
             $g['feedback']=$roll+['text'=>$o['text'].': '.$outcome,'effects'=>$effects,'situation'=>$s['id']??0,'option'=>$n,'rules'=>Rules::VERSION,'probability_trace'=>$probabilityTrace];
@@ -158,61 +167,73 @@ final class Game {
                 elseif($g['round']===14) $g['stage']='resumo'; else { $g['round']++; $g['stage']='treino'; }
             } elseif(($s['id']??0)===MatchPenalty::SITUATION_REQUEST) {
                 $i=self::currentIndex($g); $m=&$g['matches'][$i]; $m['participated_on_field']=true; $m['entered_on_field']=true;
+                $resumeWindow = (string)($m['active_match_penalty']['window'] ?? '');
                 if($n===0) {
                     $conf = $g['states']['confianca'] ?? 50;
                     $coach = $g['states']['confianca_treinador'] ?? 50;
                     $lead = $g['states']['lideranca'] ?? 50;
                     $accepted = ($conf >= 55 || $coach >= 55 || $lead >= 55) && (random_int(1,100) <= 75);
                     if ($accepted) {
-                        $m['active_match_penalty'] = ['status' => 'taking_kick', 'context_message' => 'O companheiro aceita seu pedido e entrega a bola. A cobrança é sua.'];
+                        $m['active_match_penalty'] = ['status' => 'taking_kick', 'window' => $resumeWindow !== '' ? $resumeWindow : null, 'context_message' => 'O companheiro aceita seu pedido e entrega a bola. A cobrança é sua.'];
                         $g['feedback']['text'] = 'O companheiro autorizou sua cobrança. Prepare-se para bater o pênalti.';
                     } else {
                         $g['feedback']['text'] = 'O cobrador oficial preferiu manter a responsabilidade da cobrança.';
                         MatchPenalty::resolveTeammatePenalty($g, $m, false);
-                        self::nextSegment($g);
+                        self::nextSegment($g, $resumeWindow);
                     }
                 } elseif($n===1) {
                     $g['feedback']['text'] = 'Você respeita a hierarquia da equipe.';
                     MatchPenalty::resolveTeammatePenalty($g, $m, false);
-                    self::nextSegment($g);
+                    self::nextSegment($g, $resumeWindow);
                 } else {
                     $g['feedback']['text'] = 'Você incentiva o companheiro na cobrança.';
                     MatchPenalty::resolveTeammatePenalty($g, $m, true);
-                    self::nextSegment($g);
+                    self::nextSegment($g, $resumeWindow);
                 }
             } elseif(($s['id']??0)===MatchPenalty::SITUATION_KICK) {
-                $i=self::currentIndex($g); $m=&$g['matches'][$i]; $m['participated_on_field']=true; $m['entered_on_field']=true; $st=&$m['stats']; $own=$m['home']===$g['club']?'hg':'ag';
-                $st['shots']++;
-                $st['penalties_taken'] = ($st['penalties_taken'] ?? 0) + 1;
+                $i=self::currentIndex($g); $m=&$g['matches'][$i];
+                $m['resolved_penalties'] = $m['resolved_penalties'] ?? [];
+                $resumeWindow = (string)($m['active_match_penalty']['window'] ?? '');
+                $occId = MatchPenalty::occurrenceId($m);
+                $alreadyResolved = MatchPenalty::isTeamOccurrenceResolved($m, $occId);
                 unset($m['active_match_penalty']);
-                if($roll['success']) {
-                    $m[$own]++; $st['goals']++; $st['penalties_scored'] = ($st['penalties_scored'] ?? 0) + 1;
-                    $g['feedback']['highlight'] = 'goal';
-                    $beforeConf = $g['states']['confianca'];
-                    $g['states']['confianca'] = self::clamp($beforeConf + self::goalConfidenceDelta($g, (int)$st['goals']));
-                    $g['feedback']['effects']['confianca'] = ($g['feedback']['effects']['confianca'] ?? 0) + ($g['states']['confianca'] - $beforeConf);
-                    $g['feedback']['sound_event_id'] = self::emitSoundEvent($m, $g, 'GOAL_SCORED', (int)$m['minute']);
-                    $g['feedback']['text'] = 'GOL DE PÊNALTI! Você cobra com frieza e balança as redes!';
-                    $m['log'][] = ['minute' => $m['minute'], 'text' => "{$m['minute']}' | GOL DE PÊNALTI! Cobrança impecável!"];
-                } else {
-                    $st['penalties_missed'] = ($st['penalties_missed'] ?? 0) + 1;
-                    $g['feedback']['sound_event'] = 'NO_GOAL';
-                    $g['feedback']['sound_event_id'] = self::emitSoundEvent($m, $g, 'NO_GOAL', (int)$m['minute']);
-                    $missKind = match(random_int(1,3)) { 1 => 'saved', 2 => 'post', default => 'wide' };
-                    if ($missKind === 'saved') {
-                        $g['feedback']['text'] = 'DEFENDE O GOLEIRO! O arqueiro acerta o canto e espalma o pênalti!';
-                        $m['log'][] = ['minute' => $m['minute'], 'text' => "{$m['minute']}' | Pênalti desperdiçado: o goleiro defende sua finalização."];
-                    } elseif ($missKind === 'post') {
-                        self::emitSoundEvent($m, $g, 'BALL_HIT_POST', (int)$m['minute']);
-                        $g['feedback']['text'] = 'NA TRAVE! A bola explode no poste e não entra!';
-                        $m['log'][] = ['minute' => $m['minute'], 'text' => "{$m['minute']}' | Pênalti desperdiçado: finalização carimba o poste!"];
+                if (!$alreadyResolved) {
+                    $m['participated_on_field']=true; $m['entered_on_field']=true; $st=&$m['stats']; $own=$m['home']===$g['club']?'hg':'ag';
+                    $m['resolved_penalties'][] = $occId;
+                    $st['shots']++;
+                    $st['penalties_taken'] = ($st['penalties_taken'] ?? 0) + 1;
+                    if($roll['success']) {
+                        $m[$own]++; $st['goals']++; $st['penalties_scored'] = ($st['penalties_scored'] ?? 0) + 1;
+                        $g['feedback']['highlight'] = 'goal';
+                        $beforeConf = $g['states']['confianca'];
+                        $g['states']['confianca'] = self::clamp($beforeConf + self::goalConfidenceDelta($g, (int)$st['goals']));
+                        $g['feedback']['effects']['confianca'] = ($g['feedback']['effects']['confianca'] ?? 0) + ($g['states']['confianca'] - $beforeConf);
+                        foreach (self::effects(['finalizacao' => 2], $roll, $g) as $k => $v) {
+                            $g['feedback']['effects'][$k] = ($g['feedback']['effects'][$k] ?? 0) + $v;
+                        }
+                        $g['feedback']['sound_event_id'] = self::emitSoundEvent($m, $g, 'GOAL_SCORED', (int)$m['minute']);
+                        $g['feedback']['text'] = 'GOL DE PÊNALTI! Você cobra com frieza e balança as redes!';
+                        $m['log'][] = ['minute' => $m['minute'], 'text' => "{$m['minute']}' | GOL DE PÊNALTI! Cobrança impecável!"];
                     } else {
-                        $g['feedback']['text'] = 'PRA FORA! A bola sai raspando a trave!';
-                        $m['log'][] = ['minute' => $m['minute'], 'text' => "{$m['minute']}' | Pênalti desperdiçado: finalização pela linha de fundo."];
+                        $st['penalties_missed'] = ($st['penalties_missed'] ?? 0) + 1;
+                        $g['feedback']['sound_event'] = 'NO_GOAL';
+                        $g['feedback']['sound_event_id'] = self::emitSoundEvent($m, $g, 'NO_GOAL', (int)$m['minute']);
+                        $missKind = match(random_int(1,3)) { 1 => 'saved', 2 => 'post', default => 'wide' };
+                        if ($missKind === 'saved') {
+                            $g['feedback']['text'] = 'DEFENDE O GOLEIRO! O arqueiro acerta o canto e espalma o pênalti!';
+                            $m['log'][] = ['minute' => $m['minute'], 'text' => "{$m['minute']}' | Pênalti desperdiçado: o goleiro defende sua finalização."];
+                        } elseif ($missKind === 'post') {
+                            self::emitSoundEvent($m, $g, 'BALL_HIT_POST', (int)$m['minute']);
+                            $g['feedback']['text'] = 'NA TRAVE! A bola explode no poste e não entra!';
+                            $m['log'][] = ['minute' => $m['minute'], 'text' => "{$m['minute']}' | Pênalti desperdiçado: finalização carimba o poste!"];
+                        } else {
+                            $g['feedback']['text'] = 'PRA FORA! A bola sai raspando a trave!';
+                            $m['log'][] = ['minute' => $m['minute'], 'text' => "{$m['minute']}' | Pênalti desperdiçado: finalização pela linha de fundo."];
+                        }
                     }
                 }
                 $confBeforeSeg = $g['states']['confianca'];
-                self::nextSegment($g);
+                self::nextSegment($g, $resumeWindow);
                 if ($g['states']['confianca'] !== $confBeforeSeg) {
                     $g['feedback']['effects']['confianca'] = ($g['feedback']['effects']['confianca'] ?? 0) + ($g['states']['confianca'] - $confBeforeSeg);
                 }
@@ -544,11 +565,24 @@ final class Game {
             }
         }
     }
-    private static function nextSegment(array &$g): void {
-        $m=$g['matches'][self::currentIndex($g)];
-        $cur=(int)($m['minute']??0);
-        $next=match($cur) {15=>35,35=>45,60=>70,70=>80,80=>90,default=>max(90,$cur)};
-        self::segment($g,$next);
+    private static function nextSegment(array &$g, ?string $resumeWindow = null): void {
+        $i = self::currentIndex($g);
+        $m = &$g['matches'][$i];
+        $cur = (int)($m['minute'] ?? 0);
+        if ($resumeWindow !== null && $resumeWindow !== '' && preg_match('/^\d+-(\d+)$/', $resumeWindow, $wm)) {
+            $next = max($cur, (int)$wm[1]);
+        } else {
+            $next = match ($cur) {0=>15,15=>35,35=>45,45=>60,60=>70,70=>80,80=>90,default=>max(90,$cur)};
+        }
+        $effectiveWindowKey = $cur . '-' . $next;
+        if ($resumeWindow !== null && $next > $cur) {
+            $m['evaluated_penalties'] = $m['evaluated_penalties'] ?? [];
+            if (!in_array($effectiveWindowKey, $m['evaluated_penalties'], true)) {
+                $m['evaluated_penalties'][] = $effectiveWindowKey;
+            }
+        }
+        unset($m);
+        self::segment($g, $next);
     }
     private static function segment(array &$g,int $next): void {
         $i=self::currentIndex($g); $m=&$g['matches'][$i];
@@ -570,8 +604,10 @@ final class Game {
             if (empty($m['active_match_penalty']) && !in_array($windowKey, $m['evaluated_penalties'], true)) {
                 $m['evaluated_penalties'][] = $windowKey;
                 $isProtagonistOnField = MatchParticipation::canActOnField($m);
-                $penaltyRoll = random_int(1, 100);
-                if ($penaltyRoll <= 5) {
+                $segProb = class_exists('BalanceService') ? (float)BalanceService::param('match.penalties.in_match', 'segment_team_prob', 0.025) : 0.025;
+                $permille = max(0, min(499, (int)round($segProb * 1000)));
+                $penaltyRoll = random_int(1, 1000);
+                if ($permille > 0 && $penaltyRoll <= $permille) {
                     // Team penalty awarded!
                     self::emitSoundEvent($m, $g, 'WHISTLE_FOUL', (int)$m['minute']);
                     $victim = $g['name'];
@@ -596,7 +632,7 @@ final class Game {
                     } else {
                         MatchPenalty::resolveTeammatePenalty($g, $m, false);
                     }
-                } elseif ($penaltyRoll >= 96) {
+                } elseif ($permille > 0 && $penaltyRoll >= (1001 - $permille)) {
                     // Opponent penalty
                     MatchPenalty::resolveOpponentPenalty($g, $m);
                 }

@@ -52,13 +52,83 @@ final class MatchPenalty {
     }
 
     /**
+     * Resolve a identidade canônica da ocorrência de pênalti da equipe na partida.
+     */
+    public static function occurrenceId(array $m): string {
+        $window = (string)($m['active_match_penalty']['window'] ?? '');
+        if ($window !== '') {
+            return $window;
+        }
+        return 'pen:' . (int)($m['minute'] ?? 0);
+    }
+
+    /**
+     * Verifica se a ocorrência atual da equipe já foi resolvida, reconciliando chaves canônicas
+     * e legadas pelo início da janela e minuto, sem confundir cobranças adversárias nem outras janelas.
+     */
+    public static function isTeamOccurrenceResolved(array $m, ?string $explicitId = null): bool {
+        $resolved = $m['resolved_penalties'] ?? [];
+        if ($resolved === []) {
+            return false;
+        }
+        $minute = (int)($m['minute'] ?? 0);
+        $window = (string)($m['active_match_penalty']['window'] ?? '');
+        $occId = $explicitId ?? self::occurrenceId($m);
+        $hasFullWindow = preg_match('/^(\d+)-(\d+)$/', $window, $wm) === 1;
+        if (!$hasFullWindow && $explicitId !== null && preg_match('/^(\d+)-(\d+)$/', $explicitId, $em) === 1) {
+            $window = $explicitId;
+            $wm = $em;
+            $hasFullWindow = true;
+        }
+        $startMin = $hasFullWindow ? (int)$wm[1] : $minute;
+
+        $legacyMinuteKeys = [
+            'pen:' . $startMin,
+            'teammate:' . $startMin,
+            'protagonist:' . $startMin,
+            'protagonist:pen:' . $startMin,
+        ];
+        if (!$hasFullWindow && $minute !== $startMin) {
+            $legacyMinuteKeys[] = 'pen:' . $minute;
+            $legacyMinuteKeys[] = 'teammate:' . $minute;
+            $legacyMinuteKeys[] = 'protagonist:' . $minute;
+            $legacyMinuteKeys[] = 'protagonist:pen:' . $minute;
+        }
+
+        foreach ($resolved as $rk) {
+            $key = (string)$rk;
+            if (str_starts_with($key, 'opponent:')) {
+                continue;
+            }
+            if ($hasFullWindow) {
+                // Com janela válida, usar sua identidade completa; reconciliar por minuto apenas chaves legadas sem janela completa.
+                if ($key === $window || $key === 'protagonist:' . $window) {
+                    return true;
+                }
+                if (in_array($key, $legacyMinuteKeys, true)) {
+                    return true;
+                }
+                continue;
+            }
+            // Sem janela completa no estado ativo, reconciliar pelo minuto corrente com chaves legadas ou janelas iniciadas nele.
+            if ($key === $occId || $key === 'protagonist:' . $occId || in_array($key, $legacyMinuteKeys, true)) {
+                return true;
+            }
+            if (preg_match('/^(?:protagonist:)?(\d+)-\d+$/', $key, $km) && (int)$km[1] === $minute) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Resolve a cobrança efetuada por um companheiro de equipe
      */
     public static function resolveTeammatePenalty(array &$g, array &$m, bool $encouraged = false, ?string $occurrenceId = null): void {
-        $minute = $m['minute'] ?? 0;
+        $minute = (int)($m['minute'] ?? 0);
         $m['resolved_penalties'] = $m['resolved_penalties'] ?? [];
-        $penKey = $occurrenceId ?? ($m['active_match_penalty']['window'] ?? ('teammate:' . $minute));
-        if (in_array($penKey, $m['resolved_penalties'], true)) {
+        $penKey = $occurrenceId ?? self::occurrenceId($m);
+        if (self::isTeamOccurrenceResolved($m, $penKey)) {
             unset($m['active_match_penalty']);
             return;
         }
