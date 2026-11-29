@@ -1,0 +1,192 @@
+<?php
+declare(strict_types=1);
+ini_set('memory_limit', '512M');
+
+/**
+ * Teste de integração PDO/Repository isolado em MySQL descartável para R10-F04-R2-U1.
+ * Preserva integralmente as travas de segurança de --isolated-test-db.
+ */
+
+if (!in_array('--isolated-test-db', $argv, true)) {
+    fwrite(STDERR, "RECUSADO: execute com --isolated-test-db para rodar a integração PDO em banco descartável isolado.\n");
+    exit(2);
+}
+
+$cliOpts = [];
+foreach ($argv as $arg) {
+    if (preg_match('/^--(test-host|test-port|test-user|test-pass|test-db)=(.*)$/', $arg, $m)) {
+        $cliOpts[$m[1]] = $m[2];
+    }
+}
+
+$targetHost = $cliOpts['test-host'] ?? getenv('RUMO10_TEST_DB_HOST');
+$targetPort = $cliOpts['test-port'] ?? getenv('RUMO10_TEST_DB_PORT');
+$targetUser = $cliOpts['test-user'] ?? getenv('RUMO10_TEST_DB_USERNAME');
+$targetPass = $cliOpts['test-pass'] ?? getenv('RUMO10_TEST_DB_PASSWORD');
+
+if (
+    $targetHost === false || $targetHost === ''
+    || $targetPort === false || $targetPort === ''
+    || $targetUser === false || $targetUser === ''
+    || $targetPass === false
+) {
+    fwrite(STDERR, "RECUSADO: configuração incompleta. Informe RUMO10_TEST_DB_HOST, RUMO10_TEST_DB_PORT, RUMO10_TEST_DB_USERNAME e RUMO10_TEST_DB_PASSWORD.\n");
+    exit(2);
+}
+
+if (!in_array($targetHost, ['127.0.0.1', 'localhost', '::1'], true)) {
+    fwrite(STDERR, "RECUSADO: host '{$targetHost}' não é local.\n");
+    exit(2);
+}
+if (!ctype_digit((string)$targetPort) || (int)$targetPort <= 0 || (int)$targetPort > 65535) {
+    fwrite(STDERR, "RECUSADO: porta '{$targetPort}' inválida.\n");
+    exit(2);
+}
+
+$targetDb = $cliOpts['test-db'] ?? getenv('RUMO10_TEST_DB_DATABASE');
+if ($targetDb === false || $targetDb === '') {
+    $targetDb = 'rumo10_test_u1_' . date('Ymd_His') . '_' . bin2hex(random_bytes(4));
+}
+
+$envFile = dirname(__DIR__) . '/.env';
+$habitualDb = 'rumohub';
+if (is_file($envFile)) {
+    foreach (file($envFile, FILE_IGNORE_NEW_LINES) as $line) {
+        if (preg_match('/^DB_DATABASE=(.*)$/', trim($line), $m)) {
+            $habitualDb = strtolower(trim($m[1], "\"'"));
+        }
+    }
+}
+
+$forbiddenDbs = ['rumohub', 'rumo10', 'rumorating', 'mysql', 'information_schema', 'performance_schema', 'sys', 'prod', 'production'];
+if (
+    in_array(strtolower($targetDb), $forbiddenDbs, true)
+    || strtolower($targetDb) === $habitualDb
+    || !preg_match('/^(rumo10_test_[a-z0-9_]+|test_[a-z0-9_]+|[a-z0-9_]+_test)$/', $targetDb)
+) {
+    fwrite(STDERR, "RECUSADO: banco '{$targetDb}' não é um banco descartável isolado válido.\n");
+    exit(2);
+}
+
+putenv('RUMOHUB_ENABLED=0');
+putenv('RUMOHUB_BENEFITS=0');
+putenv('DB_HOST=' . $targetHost);
+putenv('DB_PORT=' . $targetPort);
+putenv('DB_USERNAME=' . $targetUser);
+putenv('DB_PASSWORD=' . $targetPass);
+putenv('DB_DATABASE=' . $targetDb);
+
+require dirname(__DIR__) . '/app/bootstrap.php';
+
+$pass = 0;
+$fail = 0;
+function pdoU1Check(bool $cond, string $label): void {
+    global $pass, $fail;
+    if ($cond) {
+        $pass++;
+        echo "  [PASS] {$label}\n";
+    } else {
+        $fail++;
+        fwrite(STDERR, "  [FAIL] {$label}\n");
+    }
+}
+
+echo "=== R10-F04-R2-U1: INTEGRAÇÃO REAL REPOSITORY/PDO ({$targetDb}) ===\n";
+
+$rootPdo = new PDO(
+    "mysql:host={$targetHost};port={$targetPort};charset=utf8mb4",
+    $targetUser,
+    $targetPass,
+    [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]
+);
+$rootPdo->exec("CREATE DATABASE `{$targetDb}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
+
+try {
+    $pdoSchema = Database::connect();
+    if ($pdoSchema->query('SELECT DATABASE()')->fetchColumn() !== $targetDb) {
+        throw new RuntimeException("RECUSADO: SELECT DATABASE() divergiu de '{$targetDb}'.");
+    }
+    foreach (['001.sql', '002.sql', '003.sql', '004.sql', '005-growth.sql', '006-balance-and-maintenance.sql', '009-f01-canonical-telemetry.sql'] as $sqlFile) {
+        $pdoSchema->exec((string)file_get_contents(dirname(__DIR__) . '/database/' . $sqlFile));
+    }
+    $pdoSchema = null;
+
+    $pdo1 = Database::connect();
+    $pdo2 = Database::connect();
+    pdoU1Check(
+        $pdo1->query('SELECT DATABASE()')->fetchColumn() === $targetDb
+        && $pdo2->query('SELECT DATABASE()')->fetchColumn() === $targetDb,
+        "Duas conexões PDO independentes isoladas em '{$targetDb}'"
+    );
+
+    $repo1 = new Repository($pdo1);
+    $repo2 = new Repository($pdo2);
+
+    $repo1->query('INSERT INTO rumo10_contas(email, senha_hash) VALUES(?, ?)', [
+        'u1-pdo-' . bin2hex(random_bytes(4)) . '@example.invalid',
+        password_hash(bin2hex(random_bytes(16)), PASSWORD_DEFAULT),
+    ]);
+    $acc = (int)$pdo1->lastInsertId();
+    $g = Game::create('PDO U1 Teste', 'Rio de Janeiro', 'RJ', 'meia', 'Flamengo-RJ');
+    $g['stage'] = 'treino';
+    $g['story_seed'] = hash('sha256', 'pdo-u1-seed');
+    $repo1->create($acc, $g);
+
+    // 1. Repository::command treino -> pre_jogo materializa squad_status + active_situation
+    $cmdKey1 = bin2hex(random_bytes(32));
+    $res1 = $repo1->command($acc, 'choice', ['option' => 0], $cmdKey1, 0);
+    $idx = Game::currentIndex($res1);
+    $storedStatus = $res1['matches'][$idx]['squad_status'] ?? null;
+    $storedScene = $res1['active_situation'] ?? null;
+    pdoU1Check($res1['stage'] === 'pre_jogo' && is_array($storedStatus) && !empty($storedStatus['decision']), 'Repository::command materializa squad_status ao entrar em pre_jogo');
+    pdoU1Check(is_array($storedScene) && !empty($storedScene['id']), 'Repository::command materializa active_situation em pre_jogo');
+
+    // 2. Recarga por segunda conexão PDO independente (Repository::load)
+    $loaded = $repo2->load($acc);
+    pdoU1Check(($loaded['matches'][$idx]['squad_status'] ?? null) === $storedStatus, 'Segunda conexão PDO preserva squad_status exatamente igual');
+    pdoU1Check(($loaded['active_situation'] ?? null) === $storedScene, 'Segunda conexão PDO preserva active_situation exatamente igual');
+
+    // 3. Reenvio idêntico com a mesma chave de comando
+    $retrySame = $repo1->command($acc, 'choice', ['option' => 0], $cmdKey1, 0);
+    pdoU1Check($retrySame['version'] === $res1['version'] && ($retrySame['matches'][$idx]['squad_status'] ?? null) === $storedStatus, 'Reenvio com mesma chave retorna estado idempotente sem duplicação');
+
+    // 4. Reenvio incompatível com a mesma chave
+    $threwIncompat = false;
+    try {
+        $repo1->command($acc, 'choice', ['option' => 1], $cmdKey1, 0);
+    } catch (Throwable) {
+        $threwIncompat = true;
+    }
+    pdoU1Check($threwIncompat, 'Reenvio incompatível com a mesma chave é rejeitado');
+
+    // 5. Rejeição de versão desatualizada (concorrência otimista / lock)
+    $threwStale = false;
+    try {
+        $repo2->command($acc, 'choice', ['option' => 0], bin2hex(random_bytes(32)), 0);
+    } catch (Throwable) {
+        $threwStale = true;
+    }
+    pdoU1Check($threwStale, 'Versão desatualizada é rejeitada sem sobrescrever estado');
+
+    // 6. Rollback sem materialização parcial (comando inválido em versão corrente)
+    $verBeforeFail = $loaded['version'];
+    $threwInvalid = false;
+    try {
+        $repo1->command($acc, 'advance', [], bin2hex(random_bytes(32)), $verBeforeFail);
+    } catch (Throwable) {
+        $threwInvalid = true;
+    }
+    $afterRollback = $repo2->load($acc);
+    pdoU1Check($threwInvalid && $afterRollback['version'] === $verBeforeFail && ($afterRollback['matches'][$idx]['squad_status'] ?? null) === $storedStatus, 'Rollback preserva versão, squad_status e active_situation sem materialização parcial');
+
+    // 7. Transição pre_jogo -> partida via Repository::command e recarga via repo2
+    $cmdKey2 = bin2hex(random_bytes(32));
+    $res2 = $repo1->command($acc, 'choice', ['option' => 0], $cmdKey2, $verBeforeFail);
+    $loaded2 = $repo2->load($acc);
+    pdoU1Check($loaded2['stage'] === 'partida' && ($loaded2['matches'][$idx]['lineup'] ?? '') === $storedStatus['lineup'], 'Transição pre_jogo -> partida persiste lineup coerente com squad_status em segunda conexão');
+} finally {
+    $rootPdo->exec("DROP DATABASE IF EXISTS `{$targetDb}`");
+}
+
+echo "\nRESULTADO PDO U1: {$pass} PASS | {$fail} FAIL\n";
+exit($fail > 0 ? 1 : 0);

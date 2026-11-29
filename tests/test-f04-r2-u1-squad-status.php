@@ -313,22 +313,180 @@ u1Check(
 // =========================================================================
 echo "5. Validando os três modos de jogo (Normal, Rápido, Expresso)...\n";
 
+u1Check(PlayMode::canChange(makeCareer('Flamengo-RJ', 'meia', 64, 98)) === false, '12.5: PlayMode::canChange permanece false');
+$threwModeChange = false;
+try {
+    PlayMode::change(makeCareer('Flamengo-RJ', 'meia', 64, 98), 'rapido');
+} catch (InvalidArgumentException) {
+    $threwModeChange = true;
+}
+u1Check($threwModeChange, '12.5: PlayMode::change rejeita mudança de modo');
+
 foreach (['normal', 'rapido', 'expresso'] as $mode) {
     $gm = makeCareer('Flamengo-RJ', 'meia', 64, 99);
     $gm['stage'] = 'treino';
     $gm['play_mode'] = $mode;
     if ($mode === 'normal') {
-        $gm = Game::command($gm, 'choice', ['option' => 0], true); // treino -> pre_jogo
-        $stMode = $gm['matches'][Game::currentIndex($gm)]['squad_status'] ?? null;
-        $gm = Game::command($gm, 'choice', ['option' => 0], true); // pre_jogo -> partida
-        $mLineup = $gm['matches'][Game::currentIndex($gm)]['lineup'] ?? '';
-        u1Check($stMode !== null && $stMode['lineup'] === $mLineup, "12.5: Modo normal materializa e aplica squad_status ('{$mLineup}')");
+        for ($r = 1; $r <= 3; $r++) {
+            $gm = Game::command($gm, 'choice', ['option' => 0], true); // treino -> pre_jogo
+            $curIdx = Game::currentIndex($gm);
+            $stMode = $gm['matches'][$curIdx]['squad_status'] ?? null;
+            $gm = Game::command($gm, 'choice', ['option' => 0], true); // pre_jogo -> partida
+            while ($gm['stage'] === 'partida') {
+                $act = MatchParticipation::canActOnField($gm['matches'][$curIdx]) ? 'choice' : 'advance';
+                $gm = Game::command($gm, $act, $act === 'choice' ? ['option' => 0] : [], true);
+            }
+            $mDone = $gm['matches'][$curIdx];
+            u1Check($stMode !== null && $stMode['lineup'] === ($mDone['lineup'] ?? ''), "12.5 (normal r{$r}): squad_status coerente com lineup");
+            u1Check(($mDone['status'] ?? '') === 'finalizada', "12.5 (normal r{$r}): partida finalizada");
+            if (in_array($stMode['decision'], [SquadStatus::DECISION_SUSPENDED, SquadStatus::DECISION_NOT_SELECTED], true)) {
+                u1Check((int)$mDone['stats']['minutes'] === 0, "12.5 (normal r{$r}): suspenso/não relacionado com 0 minutos");
+            }
+            $gm = Game::command($gm, 'choice', ['option' => 0], true); // fim_semana -> treino r+1
+        }
     } else {
         $gm = Game::command($gm, 'simulate', ['plan' => 'equilibrio'], true);
         $playedMatches = $gm['pace_report']['matches'] ?? [];
-        u1Check(count($playedMatches) >= 1, "12.5: Modo {$mode} conclui simulação com SquadStatus");
+        u1Check(count($playedMatches) >= 1, "12.5 ({$mode}): simulação concluída");
+        $checked = 0;
+        foreach ($gm['matches'] as $mSim) {
+            if (($mSim['status'] ?? '') !== 'finalizada') {
+                continue;
+            }
+            if (!isset($mSim['squad_status'])) {
+                continue;
+            }
+            $checked++;
+            $dec = $mSim['squad_status']['decision'];
+            u1Check(($mSim['lineup'] ?? '') === $mSim['squad_status']['lineup'], "12.5 ({$mode}): lineup === squad_status.lineup");
+            if (in_array($dec, [SquadStatus::DECISION_SUSPENDED, SquadStatus::DECISION_NOT_SELECTED], true)) {
+                u1Check((int)($mSim['stats']['minutes'] ?? -1) === 0, "12.5 ({$mode}): suspenso/não relacionado com 0 min");
+            }
+        }
+        u1Check($checked >= 1, "12.5 ({$mode}): todas as partidas finalizadas validam squad_status x lineup");
     }
 }
+
+// =========================================================================
+// 6. U1-R1: Precedência, Revalidação, Reconciliação, Narrativa P01/Legado e Cronologia
+// =========================================================================
+echo "6. Validando correções U1-R1 (U1-P01 a U1-P04 e Seção 8)...\n";
+
+// U1-P01: Limites exatos de energia (14 vs 15) e risco_lesao (85 vs 86)
+$gLim = makeCareer('Flamengo-RJ', 'meia', 92, 200);
+$gLim['states']['energia'] = 15;
+$gLim['states']['risco_lesao'] = 85;
+u1Check(SquadStatus::evaluate($gLim)['available'] === true, 'U1-P01: energia=15 e risco_lesao=85 permanecem disponíveis');
+$gLim['states']['energia'] = 14;
+u1Check(SquadStatus::evaluate($gLim)['decision'] === SquadStatus::DECISION_NOT_SELECTED, 'U1-P01: energia=14 bloqueia disponibilidade');
+$gLim['states']['energia'] = 80;
+$gLim['states']['risco_lesao'] = 86;
+u1Check(SquadStatus::evaluate($gLim)['decision'] === SquadStatus::DECISION_NOT_SELECTED, 'U1-P01: risco_lesao=86 bloqueia disponibilidade');
+
+// U1-P01: Queda de energia / risco após materialização em pre_jogo revalida sem novo sorteio
+$gPostScene = makeCareer('Flamengo-RJ', 'meia', 92, 201);
+$gPostScene['stage'] = 'pre_jogo';
+$pIdx = Game::currentIndex($gPostScene);
+$gPostScene['matches'][$pIdx]['squad_status'] = SquadStatus::evaluate($gPostScene, null, ['roll_related' => 0.01, 'roll_starter' => 0.01]);
+u1Check($gPostScene['matches'][$pIdx]['squad_status']['decision'] === SquadStatus::DECISION_STARTER, 'U1-P01: decisão inicial materializada como starter');
+$gPostScene['states']['energia'] = 10; // Simula efeito negativo da escolha pré-jogo
+MatchParticipation::prepare($gPostScene['matches'][$pIdx], $gPostScene, []);
+u1Check($gPostScene['matches'][$pIdx]['lineup'] === 'não relacionado', 'U1-P01: revalidação converte lineup para não relacionado');
+u1Check($gPostScene['matches'][$pIdx]['participation_state'] === MatchParticipation::STATE_NOT_SELECTED, 'U1-P01: revalidação aplica STATE_NOT_SELECTED');
+u1Check(($gPostScene['matches'][$pIdx]['squad_status']['original_decision'] ?? '') === SquadStatus::DECISION_STARTER, 'U1-P01: original_decision rastreado');
+u1Check(($gPostScene['matches'][$pIdx]['squad_status']['override_reason'] ?? '') === 'post_scene_impediment_revalidated', 'U1-P01: override_reason registrado');
+
+// U1-P01: Suspensão superveniente após materialização em pre_jogo
+$gPostSusp = makeCareer('Flamengo-RJ', 'meia', 92, 202);
+$gPostSusp['stage'] = 'pre_jogo';
+$psIdx = Game::currentIndex($gPostSusp);
+$gPostSusp['matches'][$psIdx]['squad_status'] = SquadStatus::evaluate($gPostSusp, null, ['roll_related' => 0.01, 'roll_starter' => 0.01]);
+$gPostSusp['disciplinary']['legacy'] = ['pending_suspension' => 1, 'suspension_reason' => 'Tribunal'];
+MatchParticipation::prepare($gPostSusp['matches'][$psIdx], $gPostSusp, []);
+u1Check($gPostSusp['matches'][$psIdx]['lineup'] === 'suspenso' && $gPostSusp['matches'][$psIdx]['participation_state'] === MatchParticipation::STATE_SUSPENDED, 'U1-P01: suspensão superveniente prevalece sobre decisão prévia');
+
+// U1-P01: Nunca promover automaticamente atleta já marcado como indisponível por simples recarga
+$gNoPromo = makeCareer('Flamengo-RJ', 'meia', 92, 203);
+$gNoPromo['stage'] = 'pre_jogo';
+$npIdx = Game::currentIndex($gNoPromo);
+$gNoPromo['states']['energia'] = 10;
+SquadStatus::materialize($gNoPromo);
+$gNoPromo['states']['energia'] = 85; // Recupera energia antes de MatchParticipation::prepare
+MatchParticipation::prepare($gNoPromo['matches'][$npIdx], $gNoPromo, []);
+u1Check($gNoPromo['matches'][$npIdx]['lineup'] === 'não relacionado', 'U1-P01: atleta indisponível não é promovido por recarga posterior');
+
+// U1-P02: Distinção available vs related (disponível mas não relacionado por decisão esportiva)
+$gSportCut = makeCareer('Flamengo-RJ', 'meia', 46, 204);
+$sSportCut = SquadStatus::evaluate($gSportCut, null, ['roll_related' => 0.99, 'roll_starter' => 0.99]);
+u1Check($sSportCut['decision'] === SquadStatus::DECISION_NOT_SELECTED && $sSportCut['available'] === true && $sSportCut['related'] === false, 'U1-P02: atleta disponível pode não ser relacionado por decisão esportiva');
+
+// U1-P02: reconcileActivePreMatchScene não derruba cena legada por não-seleção esportiva, mas derruba por impedimento absoluto
+$gLegScene = makeCareer('Flamengo-RJ', 'meia', 46, 205);
+$gLegScene['stage'] = 'pre_jogo';
+$gLegScene['active_situation'] = ['id' => 2350, 'key' => Scenes::key($gLegScene), 'snapshot' => Scenes::catalog()[2350]];
+$recLeg = SquadStatus::read($gLegScene);
+u1Check($recLeg['decision'] === SquadStatus::DECISION_BENCH, 'U1-P02: cena pré-jogo legada de banco preservada mesmo com baixo OVR');
+$gLegScene['states']['energia'] = 10;
+$recLegBlocked = SquadStatus::read($gLegScene);
+u1Check($recLegBlocked['decision'] === SquadStatus::DECISION_NOT_SELECTED && ($recLegBlocked['override_reason'] ?? '') === 'legacy_scene_overridden_by_impediment', 'U1-P02: impedimento absoluto sobrepõe cena legada com rastreabilidade');
+
+// U1-P02: reconcileExistingMatch não presume titularidade em save ambíguo sem evidência
+$gAmb = makeCareer('Flamengo-RJ', 'meia', 92, 206);
+$ambIdx = Game::currentIndex($gAmb);
+$gAmb['matches'][$ambIdx]['status'] = 'finalizada';
+$gAmb['matches'][$ambIdx]['lineup'] = '';
+$gAmb['matches'][$ambIdx]['participation_state'] = '';
+$recAmb = SquadStatus::read($gAmb);
+u1Check($recAmb['starter'] === false && in_array('legacy_ambiguous_participation_preserved', $recAmb['reasons'], true), 'U1-P02: save antigo sem evidência não presume titularidade');
+
+// U1-P02: Rejeição de contrato inválido/desconhecido
+$badSnap = ['contract_version' => 999, 'match_key' => 'x', 'decision' => 'starter'];
+u1Check(SquadStatus::isValidSnapshot($badSnap, 'x') === false, 'U1-P02: versão de contrato desconhecida rejeitada');
+$badSnap2 = ['contract_version' => 1, 'match_key' => 'x', 'decision' => 'inexistente', 'available' => true, 'related' => true, 'starter' => true, 'bench' => false, 'reasons' => [], 'signals' => []];
+u1Check(SquadStatus::isValidSnapshot($badSnap2, 'x') === false, 'U1-P02: decisão inválida rejeitada');
+
+// U1-P03: Cenas específicas 1057, 1068, 1069, 2301, 2324 bloqueadas para suspenso/não relacionado e fallback Game::situation seguro
+$gUnrel = makeCareer('Flamengo-RJ', 'meia', 92, 207);
+$gUnrel['stage'] = 'pre_jogo';
+$gUnrel['states']['energia'] = 10;
+$poolUnrel = Scenes::eligible($gUnrel);
+foreach ([1057, 1068, 1069, 2301, 2324] as $blockedId) {
+    u1Check(!in_array($blockedId, $poolUnrel, true), "U1-P03: cena {$blockedId} bloqueada para não relacionado");
+}
+$gUnrel['active_situation'] = null;
+$fbSit = Game::situation($gUnrel);
+u1Check(is_array($fbSit) && count($fbSit['options'] ?? []) === 4, 'U1-P03: fallback Game::situation em pre_jogo preserva 4 opções neutras');
+
+// U1-P04: matchKey ida/volta e Scenes::key por competição
+$kIda = SquadStatus::matchKey(['season' => 1, 'competition_id' => 'copa-br', 'competition_edition' => '2026'], ['round' => 2, 'phase' => 'semi', 'tie_id' => 'sf1', 'leg' => 1, 'home' => 'Flamengo-RJ', 'away' => 'Palmeiras-SP']);
+$kVolta = SquadStatus::matchKey(['season' => 1, 'competition_id' => 'copa-br', 'competition_edition' => '2026'], ['round' => 2, 'phase' => 'semi', 'tie_id' => 'sf1', 'leg' => 2, 'home' => 'Palmeiras-SP', 'away' => 'Flamengo-RJ']);
+u1Check($kIda !== $kVolta, 'U1-P04: matchKey distingue ida e volta em eliminatória');
+
+$gSk1 = makeCareer('Flamengo-RJ', 'meia', 70, 208);
+$gSk1['stage'] = 'pre_jogo';
+$gSk1['competition_id'] = 'br-a';
+$gSk2 = $gSk1;
+$gSk2['competition_id'] = 'copa-br';
+u1Check(Scenes::key($gSk1) !== Scenes::key($gSk2), 'U1-P04: Scenes::key distingue competições diferentes na mesma rodada');
+
+// Seção 8: Ordem cronológica de recentAverageRating entre múltiplas competições
+$gChrono = makeCareer('Flamengo-RJ', 'meia', 76, 209);
+$gChrono['official'] = true;
+$gChrono['season_competitions'] = ['comp-a', 'comp-b'];
+$gChrono['competition_id'] = 'comp-a';
+$gChrono['matches'] = [
+    ['round' => 1, 'home' => 'Flamengo-RJ', 'away' => 'A', 'status' => 'finalizada', 'stats' => ['minutes' => 90, 'rating' => 5.0]],
+    ['round' => 4, 'home' => 'Flamengo-RJ', 'away' => 'B', 'status' => 'finalizada', 'stats' => ['minutes' => 90, 'rating' => 8.0]],
+    ['round' => 5, 'home' => 'Flamengo-RJ', 'away' => 'C', 'status' => 'finalizada', 'stats' => ['minutes' => 90, 'rating' => 8.0]],
+];
+$gChrono['competitions'] = [
+    'comp-b' => ['matches' => [
+        ['round' => 2, 'home' => 'Flamengo-RJ', 'away' => 'D', 'status' => 'finalizada', 'stats' => ['minutes' => 90, 'rating' => 5.0]],
+        ['round' => 3, 'home' => 'Flamengo-RJ', 'away' => 'E', 'status' => 'finalizada', 'stats' => ['minutes' => 90, 'rating' => 8.0]],
+    ]],
+];
+$sChrono = SquadStatus::evaluate($gChrono);
+u1Check(($sChrono['signals']['recent_rating'] ?? 0) === 8.0, 'Seção 8: recentAverageRating ordena cronologicamente entre múltiplas competições (R3, R4, R5 = 8.0)');
 
 echo "\n=======================================================\n";
 echo "RESULTADO R10-F04-R2-U1: {$passCount} PASS | {$failCount} FAIL\n";

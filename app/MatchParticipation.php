@@ -21,7 +21,7 @@ final class MatchParticipation {
      */
     public static function prepare(array &$m, array &$g, array $s): void {
         $cid = $m['competition'] ?? ($g['competition_id'] ?? 'legacy');
-        $status = class_exists('SquadStatus') ? SquadStatus::materializeForMatch($m, $g) : null;
+        $status = class_exists('SquadStatus') ? SquadStatus::revalidateBeforeMatch($m, $g) : null;
         $suspended = ($status !== null)
             ? ($status['decision'] === SquadStatus::DECISION_SUSPENDED)
             : (class_exists('MatchDiscipline') && MatchDiscipline::isSuspended($g, $cid));

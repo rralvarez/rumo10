@@ -43,7 +43,11 @@ final class Game {
             elseif($m['minute']===35) $id=8;
             elseif(array_filter($m['log'],fn($l)=>$l['minute']===$m['minute'] && str_contains($l['text'],'Gol adversário'))) $id=9;
         }
-        if(!$id) return null; $s=$all[$id];
+        if(!$id) {
+            if(($g['stage']??'')==='pre_jogo' && class_exists('NarrativeSelection')) return NarrativeSelection::fallback('pre_jogo');
+            return null;
+        }
+        $s=$all[$id];
         $failures=require dirname(__DIR__).'/database/scene-failures.php';
         return ['id'=>$id,'text'=>$s[1],'options'=>array_map(fn($o,$i)=>SceneConsequences::option(['text'=>$o[0],'effects'=>$o[1],'failure_text'=>$failures[$id][$i],'action'=>self::optionType($id,$i)],$g['stage'],$id,$i),$s[2],array_keys($s[2]))];
     }

@@ -14,23 +14,27 @@ final class OpportunityForecast {
   $technical=$skillVals?array_sum($skillVals)/count($skillVals):50.0;
   $pos=(string)($g['position']??'');
   $opposition=[];$source='fallback_no_club';
+  $topOvr=null;$topOrigin=null;
   if($club!==''){
    $players=class_exists('ClubSquad')?ClubSquad::players($club):[];
    foreach($players as $p){
     if(($p['position']??'')===$pos && is_numeric($p['overall']??null)){
-     $opposition[]=(float)$p['overall'];
+     $ovr=(float)$p['overall'];
+     $opposition[]=$ovr;
+     if($topOvr===null || $ovr>$topOvr){
+      $topOvr=$ovr;
+      $topOrigin=(string)($p['origin']??'fictional');
+     }
     }
    }
-   if($opposition){
-    $isReal=false;
-    foreach($players as $p)if(($p['origin']??'')==='real'){$isReal=true;break;}
-    $source=$isReal?'real_roster':'fictional_roster';
+   if($topOvr!==null){
+    $source=($topOrigin==='real')?'real_roster':'fictional_roster';
    } else {
     $source='fallback_team_strength';
    }
   }
   rsort($opposition);
-  $reference=$opposition[0]??($club!==''&&class_exists('TeamStrength')?(float)TeamStrength::initial($club):60.0);
+  $reference=$topOvr??($club!==''&&class_exists('TeamStrength')?(float)TeamStrength::initial($club):60.0);
   return ['technical'=>(float)$technical,'reference'=>(float)$reference,'source'=>$source];
  }
  public static function estimate(array $g,string $club):array {

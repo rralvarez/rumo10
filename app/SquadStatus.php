@@ -18,17 +18,87 @@ final class SquadStatus {
     public const DECISION_BENCH = 'bench';
     public const DECISION_STARTER = 'starter';
 
+    private const VALID_DECISIONS = [
+        self::DECISION_SUSPENDED,
+        self::DECISION_NOT_SELECTED,
+        self::DECISION_BENCH,
+        self::DECISION_STARTER,
+    ];
+
     /**
-     * Identidade canônica da partida utilizando apenas identificadores disponíveis.
+     * Identidade canônica da partida utilizando apenas identificadores efetivamente disponíveis.
      */
     public static function matchKey(array $g, array $m): string {
         $season = (int)($g['season'] ?? 1);
+        $edition = (string)($m['edition'] ?? ($g['competition_edition'] ?? ''));
         $cid = (string)($m['competition'] ?? ($g['competition_id'] ?? 'legacy'));
         $phase = (string)($m['phase'] ?? ($m['stage'] ?? ($g['competition_phase'] ?? 'regular')));
+        $tie = (string)($m['tie_id'] ?? ($m['aggregate_id'] ?? ($m['leg'] ?? '')));
         $round = (int)($m['round'] ?? ($g['round'] ?? 1));
         $home = (string)($m['home'] ?? '');
         $away = (string)($m['away'] ?? '');
-        return 's' . $season . ':c' . $cid . ':p' . $phase . ':r' . $round . ':' . $home . '_vs_' . $away;
+        return 's' . $season
+            . ':e' . $edition
+            . ':c' . $cid
+            . ':p' . $phase
+            . ':t' . $tie
+            . ':r' . $round
+            . ':' . $home . '_vs_' . $away;
+    }
+
+    /**
+     * Verifica impedimentos absolutos vigentes (suspensão ou indisponibilidade física).
+     *
+     * @return array{blocked:bool,decision:string,reasons:list<string>,suspended:bool,energia:float,risco_lesao:float}
+     */
+    public static function checkAbsoluteImpediment(array $g, ?array $m = null): array {
+        $match = $m ?? self::currentMatch($g) ?? [];
+        $p = class_exists('BalanceService') ? BalanceService::params('match.squad.status.v1') : [];
+        $states = is_array($g['states'] ?? null) ? $g['states'] : [];
+        $energia = is_numeric($states['energia'] ?? null) ? (float)$states['energia'] : 80.0;
+        $riscoLesao = is_numeric($states['risco_lesao'] ?? null) ? (float)$states['risco_lesao'] : 0.0;
+
+        $cid = (string)($match['competition'] ?? ($g['competition_id'] ?? 'legacy'));
+        $suspended = class_exists('MatchDiscipline') && MatchDiscipline::isSuspended($g, $cid);
+        if ($suspended) {
+            return [
+                'blocked' => true,
+                'decision' => self::DECISION_SUSPENDED,
+                'reasons' => ['suspended_competition'],
+                'suspended' => true,
+                'energia' => $energia,
+                'risco_lesao' => $riscoLesao,
+            ];
+        }
+
+        $minEnergy = (float)($p['min_energy'] ?? 15.0);
+        $maxInjuryRisk = (float)($p['max_injury_risk'] ?? 85.0);
+        $unavailReasons = [];
+        if ($energia < $minEnergy) {
+            $unavailReasons[] = 'low_energy';
+        }
+        if ($riscoLesao > $maxInjuryRisk) {
+            $unavailReasons[] = 'high_injury_risk';
+        }
+        if ($unavailReasons !== []) {
+            return [
+                'blocked' => true,
+                'decision' => self::DECISION_NOT_SELECTED,
+                'reasons' => $unavailReasons,
+                'suspended' => false,
+                'energia' => $energia,
+                'risco_lesao' => $riscoLesao,
+            ];
+        }
+
+        return [
+            'blocked' => false,
+            'decision' => '',
+            'reasons' => [],
+            'suspended' => false,
+            'energia' => $energia,
+            'risco_lesao' => $riscoLesao,
+        ];
     }
 
     /**
@@ -41,6 +111,32 @@ final class SquadStatus {
         $matchKey = self::matchKey($g, $match);
         $p = class_exists('BalanceService') ? BalanceService::params('match.squad.status.v1') : [];
 
+        // 1 & 2. Precedência absoluta antes de carregar elenco de referência
+        $impediment = self::checkAbsoluteImpediment($g, $match);
+        $states = is_array($g['states'] ?? null) ? $g['states'] : [];
+        $confTreinador = is_numeric($states['confianca_treinador'] ?? null) ? (float)$states['confianca_treinador'] : 50.0;
+        $ritmo = is_numeric($states['ritmo_jogo'] ?? null) ? (float)$states['ritmo_jogo'] : 50.0;
+
+        if ($impediment['blocked']) {
+            return self::buildResult(
+                $matchKey,
+                'Indisponível',
+                0.0,
+                0.0,
+                0.0,
+                $impediment['decision'],
+                $impediment['reasons'],
+                [
+                    'energia' => $impediment['energia'],
+                    'confianca_treinador' => $confTreinador,
+                    'ritmo_jogo' => $ritmo,
+                    'risco_lesao' => $impediment['risco_lesao'],
+                    'suspended' => $impediment['suspended'],
+                    'reference_source' => 'skipped_impediment',
+                ]
+            );
+        }
+
         $club = (string)($g['club'] ?? '');
         $ref = OpportunityForecast::positionalReference($g, $club);
         $technical = (float)$ref['technical'];
@@ -48,65 +144,19 @@ final class SquadStatus {
         $baseUtil = OpportunityForecast::utilization($technical, $reference);
         $share = (float)$baseUtil['share'];
         $hierarchy = self::hierarchyLabel($share);
-
-        $states = is_array($g['states'] ?? null) ? $g['states'] : [];
-        $energia = is_numeric($states['energia'] ?? null) ? (float)$states['energia'] : 80.0;
-        $confTreinador = is_numeric($states['confianca_treinador'] ?? null) ? (float)$states['confianca_treinador'] : 50.0;
-        $ritmo = is_numeric($states['ritmo_jogo'] ?? null) ? (float)$states['ritmo_jogo'] : 50.0;
-        $riscoLesao = is_numeric($states['risco_lesao'] ?? null) ? (float)$states['risco_lesao'] : 0.0;
         $recentRating = self::recentAverageRating($g);
-
-        $cid = (string)($match['competition'] ?? ($g['competition_id'] ?? 'legacy'));
-        $suspended = class_exists('MatchDiscipline') && MatchDiscipline::isSuspended($g, $cid);
 
         $signals = [
             'technical' => round($technical, 2),
             'reference' => round($reference, 2),
             'reference_source' => $ref['source'],
-            'energia' => $energia,
+            'energia' => $impediment['energia'],
             'confianca_treinador' => $confTreinador,
             'ritmo_jogo' => $ritmo,
-            'risco_lesao' => $riscoLesao,
+            'risco_lesao' => $impediment['risco_lesao'],
             'recent_rating' => $recentRating,
-            'suspended' => $suspended,
+            'suspended' => false,
         ];
-
-        // 1. Precedência máxima: suspensão na competição
-        if ($suspended) {
-            return self::buildResult(
-                $matchKey,
-                $hierarchy,
-                0.0,
-                0.0,
-                0.0,
-                self::DECISION_SUSPENDED,
-                ['suspended_competition'],
-                $signals
-            );
-        }
-
-        // 2. Indisponibilidade física conforme contrato vigente
-        $minEnergy = (float)($p['min_energy'] ?? 15.0);
-        $maxInjuryRisk = (float)($p['max_injury_risk'] ?? 85.0);
-        $unavailReasons = [];
-        if ($energia < $minEnergy) {
-            $unavailReasons[] = 'low_energy';
-        }
-        if ($riscoLesao > $maxInjuryRisk) {
-            $unavailReasons[] = 'high_injury_risk';
-        }
-        if ($unavailReasons !== []) {
-            return self::buildResult(
-                $matchKey,
-                $hierarchy,
-                0.0,
-                0.0,
-                0.0,
-                self::DECISION_NOT_SELECTED,
-                $unavailReasons,
-                $signals
-            );
-        }
 
         // 3. Modificadores contextuais sobre a curva compartilhada de OpportunityForecast
         $reasons = ['sporting_hierarchy:' . $hierarchy];
@@ -129,16 +179,16 @@ final class SquadStatus {
         $contextDelta += ($ritmo - $rhythmNeutral) * $rhythmSlope;
 
         $fatigueThresh = (float)($p['energy_fatigue_threshold'] ?? 40.0);
-        if ($energia < $fatigueThresh) {
-            $contextDelta -= ($fatigueThresh - $energia) * (float)($p['energy_fatigue_slope'] ?? 0.35);
+        if ($impediment['energia'] < $fatigueThresh) {
+            $contextDelta -= ($fatigueThresh - $impediment['energia']) * (float)($p['energy_fatigue_slope'] ?? 0.35);
             $reasons[] = 'low_energy_caution';
-        } elseif ($energia >= (float)($p['energy_fresh_threshold'] ?? 85.0)) {
+        } elseif ($impediment['energia'] >= (float)($p['energy_fresh_threshold'] ?? 85.0)) {
             $contextDelta += (float)($p['energy_fresh_bonus'] ?? 1.0);
         }
 
         $injuryThresh = (float)($p['injury_caution_threshold'] ?? 60.0);
-        if ($riscoLesao >= $injuryThresh) {
-            $contextDelta -= ($riscoLesao - $injuryThresh) * (float)($p['injury_caution_slope'] ?? 0.15);
+        if ($impediment['risco_lesao'] >= $injuryThresh) {
+            $contextDelta -= ($impediment['risco_lesao'] - $injuryThresh) * (float)($p['injury_caution_slope'] ?? 0.15);
             $reasons[] = 'injury_risk_caution';
         }
 
@@ -202,6 +252,34 @@ final class SquadStatus {
     }
 
     /**
+     * Valida se um snapshot armazenado atende integralmente ao contrato vigente.
+     */
+    public static function isValidSnapshot(mixed $stored, string $expectedMatchKey): bool {
+        if (!is_array($stored)) {
+            return false;
+        }
+        if ((int)($stored['contract_version'] ?? 0) !== self::CONTRACT_VERSION) {
+            return false;
+        }
+        if (($stored['match_key'] ?? '') !== $expectedMatchKey) {
+            return false;
+        }
+        $decision = $stored['decision'] ?? '';
+        if (!is_string($decision) || !in_array($decision, self::VALID_DECISIONS, true)) {
+            return false;
+        }
+        foreach (['available', 'related', 'starter', 'bench'] as $boolKey) {
+            if (!array_key_exists($boolKey, $stored) || !is_bool($stored[$boolKey])) {
+                return false;
+            }
+        }
+        if (!is_array($stored['reasons'] ?? null) || !is_array($stored['signals'] ?? null)) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
      * Lê a decisão persistida ou reconcilia save legado sem mutar estado.
      */
     public static function read(array $g, ?array $m = null): array {
@@ -209,7 +287,7 @@ final class SquadStatus {
         if ($match !== null) {
             $matchKey = self::matchKey($g, $match);
             $stored = $match['squad_status'] ?? null;
-            if (is_array($stored) && ($stored['match_key'] ?? '') === $matchKey && !empty($stored['decision'])) {
+            if (self::isValidSnapshot($stored, $matchKey)) {
                 return $stored;
             }
             $legacy = self::reconcileExistingMatch($g, $match, $matchKey);
@@ -231,7 +309,11 @@ final class SquadStatus {
         if (empty($g['matches'])) {
             return null;
         }
-        $i = Game::currentIndex($g);
+        try {
+            $i = Game::currentIndex($g);
+        } catch (LogicException) {
+            return null;
+        }
         if (!isset($g['matches'][$i])) {
             return null;
         }
@@ -245,7 +327,7 @@ final class SquadStatus {
     public static function materializeForMatch(array &$m, array &$g, array $options = []): array {
         $matchKey = self::matchKey($g, $m);
         $stored = $m['squad_status'] ?? null;
-        if (is_array($stored) && ($stored['match_key'] ?? '') === $matchKey && !empty($stored['decision'])) {
+        if (self::isValidSnapshot($stored, $matchKey)) {
             return $stored;
         }
 
@@ -266,6 +348,52 @@ final class SquadStatus {
         return $result;
     }
 
+    /**
+     * Revalida impedimentos absolutos imediatamente antes de MatchParticipation::prepare().
+     * Preserva decisão esportiva original quando não surge novo impedimento e impede
+     * promoção automática de atleta anteriormente indisponível/suspenso.
+     */
+    public static function revalidateBeforeMatch(array &$m, array &$g): array {
+        $current = self::materializeForMatch($m, $g);
+        $impediment = self::checkAbsoluteImpediment($g, $m);
+
+        // Nunca promover automaticamente atleta já marcado como suspenso ou não relacionado
+        if (!$impediment['blocked']) {
+            return $current;
+        }
+
+        // Já estava com o mesmo impedimento absoluto (ou já bloqueado)
+        if ($current['decision'] === $impediment['decision']) {
+            return $current;
+        }
+
+        $originalDecision = $current['original_decision'] ?? $current['decision'];
+        $reasons = array_values(array_unique(array_merge(
+            $current['reasons'] ?? [],
+            ['post_scene_impediment_revalidated'],
+            $impediment['reasons']
+        )));
+        $signals = is_array($current['signals'] ?? null) ? $current['signals'] : [];
+        $signals['revalidated_energia'] = $impediment['energia'];
+        $signals['revalidated_risco_lesao'] = $impediment['risco_lesao'];
+        $signals['revalidated_suspended'] = $impediment['suspended'];
+
+        $updated = self::buildResult(
+            $current['match_key'],
+            $current['hierarchy'],
+            0.0,
+            0.0,
+            0.0,
+            $impediment['decision'],
+            $reasons,
+            $signals
+        );
+        $updated['original_decision'] = $originalDecision;
+        $updated['override_reason'] = 'post_scene_impediment_revalidated';
+        $m['squad_status'] = $updated;
+        return $updated;
+    }
+
     private static function reconcileExistingMatch(array $g, array $m, string $matchKey): ?array {
         $status = (string)($m['status'] ?? '');
         $partState = (string)($m['participation_state'] ?? '');
@@ -275,22 +403,40 @@ final class SquadStatus {
             return null;
         }
 
+        $isSuspended = ($partState === 'SUSPENDED' || $lineup === 'suspenso');
+        $isNotSelected = ($partState === 'NOT_SELECTED' || in_array($lineup, ['não relacionado', 'nao_relacionado'], true));
+        $isBench = ($partState === 'ON_BENCH' || in_array($lineup, ['reserva', 'banco'], true));
+        $isStarter = ($lineup === 'titular' || in_array($partState, ['STARTING', 'ON_FIELD', 'FULL_TIME', 'SUBSTITUTED_OUT', 'SENT_OFF'], true));
+
+        // Conflito ou ausência de evidência de escalação em save antigo: nunca presumir titularidade
+        if (($isBench && $isStarter) || (!$isSuspended && !$isNotSelected && !$isBench && !$isStarter)) {
+            $res = self::buildResult(
+                $matchKey,
+                'Legado preservado',
+                0.0,
+                0.0,
+                0.0,
+                self::DECISION_NOT_SELECTED,
+                ['legacy_ambiguous_participation_preserved'],
+                ['legacy_state' => $partState, 'legacy_lineup' => $lineup]
+            );
+            $res['lineup'] = $lineup !== '' ? $lineup : 'indefinido';
+            return $res;
+        }
+
         $decision = match (true) {
-            $partState === 'SUSPENDED' || $lineup === 'suspenso' => self::DECISION_SUSPENDED,
-            $partState === 'NOT_SELECTED' || in_array($lineup, ['não relacionado', 'nao_relacionado'], true) => self::DECISION_NOT_SELECTED,
-            $partState === 'ON_BENCH' || in_array($lineup, ['reserva', 'banco'], true) => self::DECISION_BENCH,
+            $isSuspended => self::DECISION_SUSPENDED,
+            $isNotSelected => self::DECISION_NOT_SELECTED,
+            $isBench => self::DECISION_BENCH,
             default => self::DECISION_STARTER,
         };
 
-        $ref = OpportunityForecast::positionalReference($g, (string)($g['club'] ?? ''));
-        $util = OpportunityForecast::utilization((float)$ref['technical'], (float)$ref['reference']);
-
         return self::buildResult(
             $matchKey,
-            self::hierarchyLabel((float)$util['share']),
-            (float)$util['related'],
-            (float)$util['starter'],
-            (float)$util['sub'],
+            'Legado preservado',
+            $decision === self::DECISION_SUSPENDED || $decision === self::DECISION_NOT_SELECTED ? 0.0 : 1.0,
+            $decision === self::DECISION_STARTER ? 1.0 : 0.0,
+            0.80,
             $decision,
             ['legacy_participation_preserved'],
             ['legacy_state' => $partState, 'legacy_lineup' => $lineup]
@@ -302,7 +448,13 @@ final class SquadStatus {
             return null;
         }
         $active = $g['active_situation'] ?? null;
-        if (!is_array($active) || ($active['key'] ?? '') !== Scenes::key($g)) {
+        if (!is_array($active)) {
+            return null;
+        }
+        $expectedKey = Scenes::key($g);
+        $activeKey = (string)($active['key'] ?? '');
+        $legacyNoCompKey = $g['season'] . ':' . $g['round'] . ':' . $g['stage'] . ':0';
+        if ($activeKey !== $expectedKey && $activeKey !== $legacyNoCompKey) {
             return null;
         }
 
@@ -317,22 +469,39 @@ final class SquadStatus {
             return null;
         }
 
-        $eval = self::evaluate($g, $m);
-        if ($eval['decision'] === self::DECISION_SUSPENDED || $eval['decision'] === self::DECISION_NOT_SELECTED) {
-            // Precedência de indisponibilidade/suspensão prevalece mesmo em cena legada
-            return $eval;
+        $impediment = self::checkAbsoluteImpediment($g, $m);
+        if ($impediment['blocked']) {
+            $res = self::buildResult(
+                $matchKey,
+                'Indisponível',
+                0.0,
+                0.0,
+                0.0,
+                $impediment['decision'],
+                array_merge(['legacy_scene_overridden_by_impediment'], $impediment['reasons']),
+                [
+                    'legacy_scene_id' => $id,
+                    'legacy_scene_role' => $isBench ? 'bench' : 'starter',
+                    'energia' => $impediment['energia'],
+                    'risco_lesao' => $impediment['risco_lesao'],
+                    'suspended' => $impediment['suspended'],
+                ]
+            );
+            $res['original_decision'] = $isBench ? self::DECISION_BENCH : self::DECISION_STARTER;
+            $res['override_reason'] = 'legacy_scene_overridden_by_impediment';
+            return $res;
         }
 
         $decision = $isBench ? self::DECISION_BENCH : self::DECISION_STARTER;
         return self::buildResult(
             $matchKey,
-            $eval['hierarchy'],
-            $eval['related_probability'],
-            $eval['starter_probability'],
-            $eval['sub_probability'],
+            'Legado preservado',
+            1.0,
+            $isStarter ? 1.0 : 0.0,
+            0.80,
             $decision,
             ['legacy_active_scene_reconciled'],
-            $eval['signals']
+            ['legacy_scene_id' => $id]
         );
     }
 
@@ -352,7 +521,11 @@ final class SquadStatus {
             self::DECISION_BENCH => 'reserva',
             default => 'titular',
         };
-        $available = ($decision !== self::DECISION_SUSPENDED && $decision !== self::DECISION_NOT_SELECTED);
+        $available = ($decision !== self::DECISION_SUSPENDED)
+            && !in_array('low_energy', $reasons, true)
+            && !in_array('high_injury_risk', $reasons, true);
+        $related = ($decision === self::DECISION_STARTER || $decision === self::DECISION_BENCH);
+
         return [
             'contract_version' => self::CONTRACT_VERSION,
             'match_key' => $matchKey,
@@ -363,7 +536,7 @@ final class SquadStatus {
             'decision' => $decision,
             'lineup' => $lineup,
             'available' => $available,
-            'related' => $available,
+            'related' => $related,
             'starter' => $decision === self::DECISION_STARTER,
             'bench' => $decision === self::DECISION_BENCH,
             'reasons' => $reasons,
@@ -383,26 +556,30 @@ final class SquadStatus {
         if (!class_exists('Competition') || empty($g['matches'])) {
             return null;
         }
-        $played = array_values(array_filter(
-            Competition::playerMatches($g),
-            static fn($m) => ($m['status'] ?? '') === 'finalizada'
+        $played = [];
+        $idx = 0;
+        foreach (Competition::playerMatches($g) as $m) {
+            if (($m['status'] ?? '') === 'finalizada'
                 && in_array($g['club'] ?? '', [$m['home'] ?? '', $m['away'] ?? ''], true)
                 && (($m['stats']['minutes'] ?? 0) > 0)
-        ));
+                && is_numeric($m['stats']['rating'] ?? null)
+                && (float)$m['stats']['rating'] > 0
+            ) {
+                $played[] = [
+                    'round' => (int)($m['round'] ?? 0),
+                    'order' => $idx,
+                    'rating' => (float)$m['stats']['rating'],
+                ];
+            }
+            $idx++;
+        }
         if (!$played) {
             return null;
         }
+        usort($played, static fn(array $a, array $b): int => ($a['round'] <=> $b['round']) ?: ($a['order'] <=> $b['order']));
         $last = array_slice($played, -3);
-        $sum = 0.0;
-        $count = 0;
-        foreach ($last as $m) {
-            $r = $m['stats']['rating'] ?? null;
-            if (is_numeric($r) && (float)$r > 0) {
-                $sum += (float)$r;
-                $count++;
-            }
-        }
-        return $count > 0 ? round($sum / $count, 2) : null;
+        $sum = array_sum(array_column($last, 'rating'));
+        return round($sum / count($last), 2);
     }
 
     private static function deterministicRoll(array $g, string $matchKey, string $channel): float {
@@ -427,4 +604,3 @@ final class SquadStatus {
         }
     }
 }
-

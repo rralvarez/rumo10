@@ -13,7 +13,9 @@ final class Scenes {
     }
     public static function key(array $g): string {
         $minute=0;if($g['stage']==='partida')$minute=$g['matches'][Game::currentIndex($g)]['minute'];
-        return $g['season'].':'.$g['round'].':'.$g['stage'].':'.$minute;
+        $base=$g['season'].':'.$g['round'].':'.$g['stage'].':'.$minute;
+        $cid=(string)($g['competition_id']??'');
+        return ($cid!=='' && $cid!=='legacy')?$base.':'.$cid:$base;
     }
     public static function eligible(array $g): array {
         if(!in_array($g['stage'],['treino','pre_jogo','partida','fim_semana'],true))return [];
@@ -29,6 +31,7 @@ final class Scenes {
             if($g['stage']==='pre_jogo' && in_array($id,[6,1200,1201],true) && empty($context['bench']))continue;
             if($id===1051 && empty($context['team_results_bad']))continue;
             if($id===1075 && empty($context['last_performance_bad']))continue;
+            if($g['stage']==='pre_jogo' && empty($context['related']) && in_array($id,[4,5,1050,1057,1059,1061,1062,1063,1068,1069,1073,1079,1081,1085,1089,1095,1096,1097],true))continue;
             if($g['stage']==='pre_jogo' && (bool)($s['bench']??($id===6))!==!empty($context['bench']))continue;
             if(in_array($id,[10,11],true))continue; // Não presumir patrocinador ou rival confirmado.
             if($g['stage']==='partida') {
