@@ -11,7 +11,6 @@ final class Scenes {
         foreach(NarrativeCatalog::all() as $id=>$s){if(isset($all[$id]))throw new LogicException('ID narrativo colide com legado');$all[$id]=$s;}
         return $all;
     }
-    private static function bench(array $g): bool {return $g['states']['energia']<40 || $g['states']['confianca_treinador']<35 || $g['round']%4===0;}
     public static function key(array $g): string {
         $minute=0;if($g['stage']==='partida')$minute=$g['matches'][Game::currentIndex($g)]['minute'];
         return $g['season'].':'.$g['round'].':'.$g['stage'].':'.$minute;
@@ -30,7 +29,7 @@ final class Scenes {
             if($g['stage']==='pre_jogo' && in_array($id,[6,1200,1201],true) && empty($context['bench']))continue;
             if($id===1051 && empty($context['team_results_bad']))continue;
             if($id===1075 && empty($context['last_performance_bad']))continue;
-            if($g['stage']==='pre_jogo' && (bool)($s['bench']??($id===6))!==self::bench($g))continue;
+            if($g['stage']==='pre_jogo' && (bool)($s['bench']??($id===6))!==!empty($context['bench']))continue;
             if(in_array($id,[10,11],true))continue; // Não presumir patrocinador ou rival confirmado.
             if($g['stage']==='partida') {
                 if($id===7 && ($m['minute']!==80 || $m['hg']!==$m['ag']))continue;
@@ -46,6 +45,7 @@ final class Scenes {
     }
     public static function prepare(array &$g): void {
         $g['story_seed']??=bin2hex(random_bytes(16));$key=self::key($g);
+        if(($g['stage']??'')==='pre_jogo' && class_exists('SquadStatus'))SquadStatus::materialize($g);
         if($g['stage']==='partida' && !MatchParticipation::canActOnField($g['matches'][Game::currentIndex($g)])){unset($g['active_situation']);return;}
         if(($g['active_situation']['key']??'')===$key)return;
         $pool=self::eligible($g);

@@ -21,7 +21,10 @@ final class MatchParticipation {
      */
     public static function prepare(array &$m, array &$g, array $s): void {
         $cid = $m['competition'] ?? ($g['competition_id'] ?? 'legacy');
-        $suspended = class_exists('MatchDiscipline') && MatchDiscipline::isSuspended($g, $cid);
+        $status = class_exists('SquadStatus') ? SquadStatus::materializeForMatch($m, $g) : null;
+        $suspended = ($status !== null)
+            ? ($status['decision'] === SquadStatus::DECISION_SUSPENDED)
+            : (class_exists('MatchDiscipline') && MatchDiscipline::isSuspended($g, $cid));
 
         if ($suspended) {
             $m['lineup'] = 'suspenso';
@@ -33,7 +36,9 @@ final class MatchParticipation {
             return;
         }
 
-        $absent = ($g['states']['energia'] < 15 || $g['states']['risco_lesao'] > 85);
+        $absent = ($status !== null)
+            ? ($status['decision'] === SquadStatus::DECISION_NOT_SELECTED)
+            : ($g['states']['energia'] < 15 || $g['states']['risco_lesao'] > 85);
         if ($absent) {
             $m['lineup'] = 'não relacionado';
             $m['participation_state'] = self::STATE_NOT_SELECTED;
@@ -43,7 +48,9 @@ final class MatchParticipation {
             return;
         }
 
-        $bench = ($s['bench'] ?? ($s['id'] === 6));
+        $bench = ($status !== null)
+            ? ($status['decision'] === SquadStatus::DECISION_BENCH)
+            : ($s['bench'] ?? ($s['id'] === 6));
         if ($bench) {
             $m['lineup'] = 'reserva';
             $m['participation_state'] = self::STATE_ON_BENCH;

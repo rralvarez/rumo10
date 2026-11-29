@@ -32,7 +32,7 @@ final class Game {
         $all=require dirname(__DIR__).'/database/situations.php'; $r=$g['round'];
         $id=match($g['stage']) {
             'treino'=>1+(($r-1)%3),
-            'pre_jogo'=>($g['states']['energia']<40 || $g['states']['confianca_treinador']<35 || $r%4===0)?6:($r%2===0?5:4),
+            'pre_jogo'=>(class_exists('SquadStatus')?(SquadStatus::read($g)['bench']?6:(SquadStatus::read($g)['starter']?($r%2===0?5:4):0)):(($g['states']['energia']<40 || $g['states']['confianca_treinador']<35 || $r%4===0)?6:($r%2===0?5:4))),
             // O universo piloto não presume patrocínio nem rival; S10/S11 permanecem no catálogo.
             'fim_semana'=>12,
             default=>0
