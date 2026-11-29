@@ -135,6 +135,18 @@ final class Game {
                 PenaltyShootout::decide($g,$n);
                 $g['version']++; return $g;
             }
+            if($g['stage']==='pre_jogo') {
+                if(class_exists('SquadStatus')) SquadStatus::materialize($g);
+                if(!empty($g['active_situation']) && !Scenes::isActivePreMatchSceneCompatible($g, $g['active_situation'])) {
+                    $oldSitId = (int)($g['active_situation']['id'] ?? 0);
+                    $g['invalidated_active_situation'] = ['id'=>$oldSitId,'key'=>$g['active_situation']['key']??'','reason'=>'absolute_impediment'];
+                    unset($g['active_situation']);
+                    Scenes::prepare($g);
+                    $g['feedback'] = ['text'=>'Sua condição física ou disciplinar mudou antes da partida; a preparação pré-jogo foi atualizada.','effects'=>[],'invalidated_situation'=>$oldSitId,'rules'=>Rules::VERSION];
+                    $g['version']++;
+                    return $g;
+                }
+            }
             $choices=self::choices($g); $n=filter_var($input['option']??null,FILTER_VALIDATE_INT);
             if($n===false || !isset($choices[$n])) throw new InvalidArgumentException('Escolha inválida.');
             if($g['stage']==='partida') {

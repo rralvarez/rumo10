@@ -576,7 +576,9 @@
         "tags": [
             "concentracao"
         ],
-        "gating": [],
+        "gating": {
+            "related": true
+        },
         "weight": 10,
         "rarity": "common",
         "cooldown": 2,
@@ -1251,7 +1253,9 @@
         "tags": [
             "concentracao"
         ],
-        "gating": [],
+        "gating": {
+            "related": true
+        },
         "weight": 10,
         "rarity": "common",
         "cooldown": 2,
@@ -4289,7 +4293,9 @@
         "tags": [
             "concentracao"
         ],
-        "gating": [],
+        "gating": {
+            "related": true
+        },
         "weight": 10,
         "rarity": "common",
         "cooldown": 2,
@@ -4480,7 +4486,9 @@
         "tags": [
             "concentracao"
         ],
-        "gating": [],
+        "gating": {
+            "related": true
+        },
         "weight": 10,
         "rarity": "common",
         "cooldown": 2,
@@ -4575,7 +4583,9 @@
         "tags": [
             "concentracao"
         ],
-        "gating": [],
+        "gating": {
+            "related": true
+        },
         "weight": 10,
         "rarity": "common",
         "cooldown": 2,
@@ -4860,7 +4870,9 @@
         "tags": [
             "concentracao"
         ],
-        "gating": [],
+        "gating": {
+            "related": true
+        },
         "weight": 10,
         "rarity": "common",
         "cooldown": 2,
@@ -5148,7 +5160,9 @@
         "tags": [
             "concentracao"
         ],
-        "gating": [],
+        "gating": {
+            "related": true
+        },
         "weight": 10,
         "rarity": "common",
         "cooldown": 2,
@@ -5242,7 +5256,9 @@
         "tags": [
             "concentracao"
         ],
-        "gating": [],
+        "gating": {
+            "related": true
+        },
         "weight": 10,
         "rarity": "common",
         "cooldown": 2,
@@ -5819,7 +5835,9 @@
         "tags": [
             "concentracao"
         ],
-        "gating": [],
+        "gating": {
+            "related": true
+        },
         "weight": 10,
         "rarity": "common",
         "cooldown": 2,
@@ -8130,7 +8148,9 @@
         "tags": [
             "concentracao"
         ],
-        "gating": [],
+        "gating": {
+            "related": true
+        },
         "weight": 10,
         "rarity": "common",
         "cooldown": 2,
@@ -9360,7 +9380,9 @@
         "tags": [
             "concentracao"
         ],
-        "gating": [],
+        "gating": {
+            "related": true
+        },
         "weight": 10,
         "rarity": "common",
         "cooldown": 2,

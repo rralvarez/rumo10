@@ -30,7 +30,7 @@ final class SquadStatus {
      */
     public static function matchKey(array $g, array $m): string {
         $season = (int)($g['season'] ?? 1);
-        $edition = (string)($m['edition'] ?? ($g['competition_edition'] ?? ''));
+        $edition = (string)($m['edition'] ?? ($g['competition_edition'] ?? ($g['edition'] ?? '')));
         $cid = (string)($m['competition'] ?? ($g['competition_id'] ?? 'legacy'));
         $phase = (string)($m['phase'] ?? ($m['stage'] ?? ($g['competition_phase'] ?? 'regular')));
         $group = (string)($m['group'] ?? '');
@@ -260,7 +260,7 @@ final class SquadStatus {
         if (!is_array($stored)) {
             return false;
         }
-        if ((int)($stored['contract_version'] ?? 0) !== self::CONTRACT_VERSION) {
+        if (!is_int($stored['contract_version'] ?? null) || $stored['contract_version'] !== self::CONTRACT_VERSION) {
             return false;
         }
         if (($stored['match_key'] ?? '') !== $expectedMatchKey) {
@@ -279,10 +279,11 @@ final class SquadStatus {
             }
         }
         foreach (['related_probability', 'starter_probability', 'sub_probability'] as $probKey) {
-            if (!isset($stored[$probKey]) || !is_numeric($stored[$probKey])) {
+            $raw = $stored[$probKey] ?? null;
+            if ((!is_int($raw) && !is_float($raw)) || !is_finite((float)$raw)) {
                 return false;
             }
-            $pv = (float)$stored[$probKey];
+            $pv = (float)$raw;
             if ($pv < 0.0 || $pv > 1.0) {
                 return false;
             }
@@ -290,13 +291,33 @@ final class SquadStatus {
         if (!is_array($stored['reasons'] ?? null) || !is_array($stored['signals'] ?? null)) {
             return false;
         }
+        $signals = $stored['signals'];
+        foreach (['energia', 'risco_lesao'] as $boundedKey) {
+            if (array_key_exists($boundedKey, $signals)) {
+                $sv = $signals[$boundedKey];
+                if ((!is_int($sv) && !is_float($sv)) || !is_finite((float)$sv) || (float)$sv < 0.0 || (float)$sv > 100.0) {
+                    return false;
+                }
+            }
+        }
 
         $lineup = $stored['lineup'] ?? '';
-        $isLegacyAmbiguous = in_array('legacy_ambiguous_participation_preserved', $stored['reasons'], true);
+        $reasons = $stored['reasons'];
+        $isLegacyAmbiguous = in_array('legacy_ambiguous_participation_preserved', $reasons, true);
         if ($isLegacyAmbiguous) {
-            return $stored['starter'] === false
+            return $decision === self::DECISION_NOT_SELECTED
+                && $stored['available'] === false
+                && $stored['related'] === false
+                && $stored['starter'] === false
                 && $stored['bench'] === false
-                && $stored['related'] === false;
+                && in_array($lineup, ['indefinido', 'titular', 'reserva', 'banco', 'suspenso', 'não relacionado', 'nao_relacionado'], true);
+        }
+
+        $hasImpedimentReason = in_array('suspended_competition', $reasons, true)
+            || in_array('low_energy', $reasons, true)
+            || in_array('high_injury_risk', $reasons, true);
+        if ($stored['available'] === true && $hasImpedimentReason) {
+            return false;
         }
 
         return match ($decision) {
@@ -304,12 +325,15 @@ final class SquadStatus {
                 && $stored['bench'] === false
                 && $stored['related'] === true
                 && $stored['available'] === true
-                && $lineup === 'titular',
+                && $lineup === 'titular'
+                && (float)$stored['related_probability'] > 0.0
+                && (float)$stored['starter_probability'] > 0.0,
             self::DECISION_BENCH => $stored['bench'] === true
                 && $stored['starter'] === false
                 && $stored['related'] === true
                 && $stored['available'] === true
-                && $lineup === 'reserva',
+                && $lineup === 'reserva'
+                && (float)$stored['related_probability'] > 0.0,
             self::DECISION_SUSPENDED => $stored['starter'] === false
                 && $stored['bench'] === false
                 && $stored['related'] === false
@@ -406,8 +430,11 @@ final class SquadStatus {
             return $current;
         }
 
-        // Já estava com o mesmo impedimento absoluto (ou já bloqueado)
-        if ($current['decision'] === $impediment['decision']) {
+        $alreadyBlockedSame = ($current['available'] === false)
+            && ($current['decision'] === $impediment['decision'])
+            && !array_diff($impediment['reasons'], $current['reasons'] ?? [])
+            && (($current['signals']['revalidated_suspended'] ?? ($current['signals']['suspended'] ?? null)) === $impediment['suspended']);
+        if ($alreadyBlockedSame) {
             return $current;
         }
 
@@ -418,6 +445,9 @@ final class SquadStatus {
             $impediment['reasons']
         )));
         $signals = is_array($current['signals'] ?? null) ? $current['signals'] : [];
+        $signals['energia'] = $impediment['energia'];
+        $signals['risco_lesao'] = $impediment['risco_lesao'];
+        $signals['suspended'] = $impediment['suspended'];
         $signals['revalidated_energia'] = $impediment['energia'];
         $signals['revalidated_risco_lesao'] = $impediment['risco_lesao'];
         $signals['revalidated_suspended'] = $impediment['suspended'];
@@ -450,14 +480,18 @@ final class SquadStatus {
         $isSuspended = ($partState === 'SUSPENDED' || $lineup === 'suspenso');
         $isNotSelected = ($partState === 'NOT_SELECTED' || in_array($lineup, ['não relacionado', 'nao_relacionado'], true));
         $isBenchLineup = in_array($lineup, ['reserva', 'banco'], true);
-        $isBench = ($partState === 'ON_BENCH' || $isBenchLineup);
-        // Reserva que entrou em campo (ON_FIELD/FULL_TIME/SUBSTITUTED_OUT/SENT_OFF) preserva condição inicial de reserva.
-        $isStarter = ($lineup === 'titular' || $partState === 'STARTING'
-            || (!$isBenchLineup && $partState !== 'ON_BENCH' && in_array($partState, ['ON_FIELD', 'FULL_TIME', 'SUBSTITUTED_OUT', 'SENT_OFF'], true)
-                && (int)($m['entry'] ?? 0) === 0 && empty($m['sub_in_recorded'])));
+        $hasExplicitEntry = array_key_exists('entry', $m) && is_numeric($m['entry']);
+        $entryVal = $hasExplicitEntry ? (int)$m['entry'] : null;
+        $hasSubMarker = !empty($m['sub_in_recorded']) || ($entryVal !== null && $entryVal > 0 && $entryVal < 90);
+        $inPlayOrTerminal = in_array($partState, ['ON_FIELD', 'FULL_TIME', 'SUBSTITUTED_OUT', 'SENT_OFF'], true);
 
-        // Conflito real (ex: titular marcado ON_BENCH, ou suspenso com outra condição) ou ausência total de evidência: não presumir titularidade
-        $realConflict = ($lineup === 'titular' && $partState === 'ON_BENCH')
+        $isBench = ($partState === 'ON_BENCH' || $isBenchLineup || ($lineup === '' && $hasSubMarker));
+        $isStarter = ($lineup === 'titular' && !$hasSubMarker && $partState !== 'ON_BENCH')
+            || ($partState === 'STARTING' && !$isBenchLineup && !$hasSubMarker)
+            || ($lineup === '' && $inPlayOrTerminal && $entryVal === 0 && !$hasSubMarker);
+
+        $realConflict = ($lineup === 'titular' && ($partState === 'ON_BENCH' || $hasSubMarker))
+            || ($isBenchLineup && $partState === 'STARTING')
             || ($isSuspended && ($isBench || $isStarter || $isNotSelected))
             || ($isNotSelected && ($isBench || $isStarter));
         if ($realConflict || (!$isSuspended && !$isNotSelected && !$isBench && !$isStarter)) {

@@ -53,11 +53,28 @@ final class Scenes {
             $pool[]=$id;
         }return $pool;
     }
+    public static function isActivePreMatchSceneCompatible(array $g,array $active): bool {
+        if(($g['stage']??'')!=='pre_jogo')return true;
+        $status=class_exists('SquadStatus')?SquadStatus::read($g):null;
+        if($status===null || !empty($status['available']))return true;
+        $id=(int)($active['id']??0);
+        if(in_array($id,[4,5,6,1200,1201,1050,1057,1059,1061,1062,1063,1068,1069,1073,1079,1081,1085,1089,1095,1096,1097],true))return false;
+        if($id>=2000){
+            $s=$active['snapshot']??(self::catalog()[$id]??null);
+            if($s && !NarrativeContext::allows($s,$g))return false;
+        }
+        return true;
+    }
     public static function prepare(array &$g): void {
         $g['story_seed']??=bin2hex(random_bytes(16));$key=self::key($g);
         if(($g['stage']??'')==='pre_jogo' && class_exists('SquadStatus'))SquadStatus::materialize($g);
         if($g['stage']==='partida' && !MatchParticipation::canActOnField($g['matches'][Game::currentIndex($g)])){unset($g['active_situation']);return;}
-        if(($g['active_situation']['key']??'')!=='' && self::matchesActiveKey($g,(string)$g['active_situation']['key']))return;
+        if(($g['active_situation']['key']??'')!=='' && self::matchesActiveKey($g,(string)$g['active_situation']['key'])){
+            if(($g['stage']??'')==='pre_jogo' && !self::isActivePreMatchSceneCompatible($g,$g['active_situation'])){
+                $g['invalidated_active_situation']=['id'=>$g['active_situation']['id']??0,'key'=>$g['active_situation']['key'],'reason'=>'absolute_impediment'];
+                unset($g['active_situation']);
+            }else{return;}
+        }
         $pool=self::eligible($g);
         if(!$pool && (!in_array($g['stage'],['treino','pre_jogo','partida','fim_semana'],true) || ($g['stage']==='partida' && empty(NarrativeContext::values($g)['on_field'])))){unset($g['active_situation']);return;}
         $selected=NarrativeSelection::select($g,$pool,self::catalog());$id=$selected['id'];
@@ -71,6 +88,7 @@ final class Scenes {
     public static function current(array $g): ?array {
         if(($g['stage']??'')==='partida' && !MatchParticipation::canActOnField($g['matches'][Game::currentIndex($g)]))return null;
         $active=$g['active_situation']??null;if(!$active || !self::matchesActiveKey($g,(string)($active['key']??'')))return null;
+        if(($g['stage']??'')==='pre_jogo' && !self::isActivePreMatchSceneCompatible($g,$active))return null;
         if($active['id']>=2000){
             $s=$active['snapshot']??(self::catalog()[$active['id']]??null);
             if(!$s)return null;

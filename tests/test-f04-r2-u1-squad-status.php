@@ -528,6 +528,107 @@ u1Check(SquadStatus::isValidSnapshot($corrupt2, $mkValid) === false, 'R1-P02: sn
 $corrupt3 = $validSnap; $corrupt3['starter_probability'] = 1.5;
 u1Check(SquadStatus::isValidSnapshot($corrupt3, $mkValid) === false, 'R1-P02: snapshot com probabilidade fora de [0,1] rejeitado');
 
+// =========================================================================
+// 7. R3: Correções dos Achados Codex (R3-P01 a R3-P06)
+// =========================================================================
+echo "7. Validando correções da auditoria Codex (R3-P01 a R3-P06)...\n";
+
+// R3-P01 (A01): Corte esportivo (not_selected com available=true) seguido de impedimento físico/suspensão
+$gA01 = makeCareer('Flamengo-RJ', 'meia', 46, 301);
+$gA01['stage'] = 'pre_jogo';
+$a01Idx = Game::currentIndex($gA01);
+$gA01['matches'][$a01Idx]['squad_status'] = SquadStatus::evaluate($gA01, null, ['roll_related' => 0.99, 'roll_starter' => 0.99]);
+u1Check($gA01['matches'][$a01Idx]['squad_status']['decision'] === SquadStatus::DECISION_NOT_SELECTED && $gA01['matches'][$a01Idx]['squad_status']['available'] === true, 'R3-P01: corte esportivo inicial com available=true');
+$gA01['states']['energia'] = 14;
+MatchParticipation::prepare($gA01['matches'][$a01Idx], $gA01, []);
+$stA01 = $gA01['matches'][$a01Idx]['squad_status'];
+u1Check($stA01['available'] === false && $stA01['related'] === false && $stA01['related_probability'] === 0.0 && in_array('low_energy', $stA01['reasons'], true), 'R3-P01: impedimento físico atualiza available/motivos/probabilidades mesmo quando decision já era not_selected');
+$gA01['disciplinary']['legacy'] = ['pending_suspension' => 1, 'suspension_reason' => 'Vermelho'];
+MatchParticipation::prepare($gA01['matches'][$a01Idx], $gA01, []);
+u1Check($gA01['matches'][$a01Idx]['squad_status']['decision'] === SquadStatus::DECISION_SUSPENDED && $gA01['matches'][$a01Idx]['squad_status']['available'] === false, 'R3-P01: suspensão superveniente prevalece sobre indisponibilidade física prévia');
+
+// R3-P02 (A04): Save em pre_jogo sem active_situation e sem squad_status congela decisão antes dos efeitos
+$gA04 = Game::create('Auditoria A04', 'São Paulo', 'SP', 'meia', 'Santos-SP');
+$gA04['stage'] = 'pre_jogo';
+$gA04['story_seed'] = 'fallback-0';
+$gA04['states']['energia'] = 39;
+$gA04['states']['confianca_treinador'] = 34;
+$gA04['states']['risco_lesao'] = 0;
+unset($gA04['active_situation']);
+$a04Idx = Game::currentIndex($gA04);
+$sitA04 = Game::situation($gA04);
+$afterA04 = Game::command($gA04, 'choice', ['option' => 0], false, fn($a, $b) => $a);
+u1Check((int)($sitA04['id'] ?? 0) === 6 && ($afterA04['matches'][$a04Idx]['participation_state'] ?? '') === MatchParticipation::STATE_ON_BENCH, 'R3-P02 (A04): decisão congelada antes dos efeitos da escolha pré-jogo (cena 6 -> ON_BENCH)');
+
+// R3-P03 (A05): Reconciliação histórica sem fabricar entry=0 e preservando conflitos
+$gA05Full = makeCareer('Flamengo-RJ', 'meia', 80, 303);
+$a05Idx = Game::currentIndex($gA05Full);
+$gA05Full['matches'][$a05Idx]['status'] = 'finalizada';
+$gA05Full['matches'][$a05Idx]['participation_state'] = MatchParticipation::STATE_FULL_TIME;
+$gA05Full['matches'][$a05Idx]['lineup'] = '';
+unset($gA05Full['matches'][$a05Idx]['entry']);
+$recA05Full = SquadStatus::read($gA05Full);
+u1Check($recA05Full['starter'] === false && in_array('legacy_ambiguous_participation_preserved', $recA05Full['reasons'], true), 'R3-P03: FULL_TIME sem lineup e sem entry não fabrica titularidade');
+
+$gA05ResStart = makeCareer('Flamengo-RJ', 'meia', 80, 304);
+$a05rsIdx = Game::currentIndex($gA05ResStart);
+$gA05ResStart['matches'][$a05rsIdx]['status'] = 'finalizada';
+$gA05ResStart['matches'][$a05rsIdx]['lineup'] = 'reserva';
+$gA05ResStart['matches'][$a05rsIdx]['participation_state'] = MatchParticipation::STATE_STARTING;
+$recA05ResStart = SquadStatus::read($gA05ResStart);
+u1Check($recA05ResStart['starter'] === false && $recA05ResStart['bench'] === false && in_array('legacy_ambiguous_participation_preserved', $recA05ResStart['reasons'], true), 'R3-P03: conflito reserva+STARTING preservado como ambíguo');
+
+$gA05SubNoLineup = makeCareer('Flamengo-RJ', 'meia', 80, 305);
+$a05snIdx = Game::currentIndex($gA05SubNoLineup);
+$gA05SubNoLineup['matches'][$a05snIdx]['status'] = 'finalizada';
+$gA05SubNoLineup['matches'][$a05snIdx]['lineup'] = '';
+$gA05SubNoLineup['matches'][$a05snIdx]['participation_state'] = MatchParticipation::STATE_FULL_TIME;
+$gA05SubNoLineup['matches'][$a05snIdx]['entry'] = 65;
+$gA05SubNoLineup['matches'][$a05snIdx]['sub_in_recorded'] = true;
+$recA05SubNoLineup = SquadStatus::read($gA05SubNoLineup);
+u1Check($recA05SubNoLineup['decision'] === SquadStatus::DECISION_BENCH, 'R3-P03: reserva com entrada explícita sem lineup reconciliado como DECISION_BENCH');
+
+// R3-P04 (A06): Rejeição estrita de versões decimais, NaN, sinais inválidos e atalho ambíguo corrompido
+$corruptFloatVer = $validSnap; $corruptFloatVer['contract_version'] = 1.7;
+u1Check(SquadStatus::isValidSnapshot($corruptFloatVer, $mkValid) === false, 'R3-P04: versão float 1.7 rejeitada');
+$corruptNan = $validSnap; $corruptNan['starter_probability'] = NAN;
+u1Check(SquadStatus::isValidSnapshot($corruptNan, $mkValid) === false, 'R3-P04: probabilidade NAN rejeitada');
+$corruptNegEn = $validSnap; $corruptNegEn['signals']['energia'] = -999;
+u1Check(SquadStatus::isValidSnapshot($corruptNegEn, $mkValid) === false, 'R3-P04: energia fora de [0,100] rejeitada');
+$corruptShortcut = array_replace($validSnap, ['available' => false, 'related' => false, 'starter' => false, 'bench' => false, 'lineup' => 'suspenso', 'reasons' => ['legacy_ambiguous_participation_preserved']]);
+u1Check(SquadStatus::isValidSnapshot($corruptShortcut, $mkValid) === false, 'R3-P04: atalho ambíguo com decision=starter e lineup=suspenso rejeitado');
+
+// R3-P05 (A03): Cena legada 4 ou 6 com impedimento é invalidada sem aplicar efeitos nem reinterpretar índice
+$gA03 = Game::create('Editorial A03', 'São Paulo', 'SP', 'meia', 'Santos-SP');
+$gA03['stage'] = 'pre_jogo';
+$gA03['states']['energia'] = 1;
+$gA03['active_situation'] = ['id' => 4, 'key' => Scenes::key($gA03)];
+$focoBefore = $gA03['states']['foco'] ?? 50;
+$afterA03 = Game::command($gA03, 'choice', ['option' => 1], false, fn($a, $b) => $a);
+u1Check($afterA03['stage'] === 'pre_jogo' && ($afterA03['states']['foco'] ?? 50) === $focoBefore && (int)($afterA03['feedback']['invalidated_situation'] ?? 0) === 4, 'R3-P05 (A03): comando em cena legada incompatível invalida sem aplicar efeitos e permanece em pre_jogo com cena neutra');
+u1Check((int)($afterA03['active_situation']['id'] ?? 0) !== 4, 'R3-P05 (A03): nova cena selecionada após invalidação é compatível');
+
+// R3-P06 (U1-NAR-01): Cenas 2291, 2346 e 2370 bloqueadas para suspenso/não relacionado e elegíveis para relacionados
+$gP01Blocked = makeCareer('Flamengo-RJ', 'meia', 80, 306);
+$gP01Blocked['stage'] = 'pre_jogo';
+$gP01Blocked['states']['energia'] = 1;
+$poolP01Blocked = Scenes::eligible($gP01Blocked);
+foreach ([2291, 2346, 2370] as $u1NarId) {
+    u1Check(!in_array($u1NarId, $poolP01Blocked, true), "R3-P06: cena {$u1NarId} bloqueada para atleta indisponível");
+}
+$gP01Ok = makeCareer('Flamengo-RJ', 'meia', 80, 307);
+$gP01Ok['stage'] = 'pre_jogo';
+$gP01Ok['matches'][Game::currentIndex($gP01Ok)]['squad_status'] = SquadStatus::evaluate($gP01Ok, null, ['roll_related' => 0.01, 'roll_starter' => 0.01]);
+$poolP01Ok = Scenes::eligible($gP01Ok);
+foreach ([2291, 2346, 2370] as $u1NarId) {
+    u1Check(in_array($u1NarId, $poolP01Ok, true), "R3-P06: cena {$u1NarId} permanece elegível para atleta relacionado");
+}
+
+// A07: matchKey inclui edition oficial de Competition
+$kEd1 = SquadStatus::matchKey(['season' => 1, 'edition' => 2026, 'competition_id' => 'sp-a1'], ['round' => 1, 'home' => 'A', 'away' => 'B']);
+$kEd2 = SquadStatus::matchKey(['season' => 1, 'edition' => 2027, 'competition_id' => 'sp-a1'], ['round' => 1, 'home' => 'A', 'away' => 'B']);
+u1Check($kEd1 !== $kEd2, 'A07: matchKey diferencia edições canônicas (g.edition)');
+
 echo "\n=======================================================\n";
 echo "RESULTADO R10-F04-R2-U1: {$passCount} PASS | {$failCount} FAIL\n";
 echo "=======================================================\n";
