@@ -68,6 +68,7 @@
   "app/Scenes.php",
   "app/Schedule.php",
   "app/SeasonEvaluation.php",
+  "app/SquadStatus.php",
   "app/StateCompetition.php",
   "app/TeamStrength.php",
   "app/TransferInterest.php",

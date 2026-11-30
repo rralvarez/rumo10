@@ -22,7 +22,7 @@ $bad=$sample;$bad['options'][0]['effects']=['dinheiro'=>20];ncheck((bool)Narrati
 $bad=$sample;$bad['options'][0]['effects']=['passe'=>-1];ncheck((bool)NarrativeCatalog::validate($bad),'Perda arbitrária de skill rejeitada');
 foreach(NarrativeContext::UNSUPPORTED as $tag){$bad=$sample;$bad['gating']=[$tag=>true];ncheck((bool)NarrativeCatalog::validate($bad),'Fonte sem adaptador ativa rejeitada '.$tag);ncheck(!NarrativeContext::allows($bad,ng('treino')),'Sem fonte não há elegibilidade '.$tag);}
 $g=ng('pre_jogo');$g['states']['energia']=10;ncheck(!in_array(2011,Scenes::eligible($g),true),'Não relacionado não é reserva');ncheck(!in_array(6,Scenes::eligible($g),true),'Legado não presume banco para não relacionado');
-$g=ng('pre_jogo');$g['states']['energia']=35;ncheck(!in_array(2011,Scenes::eligible($g),true),'Previsão de reserva sem confirmação não sustenta cena');$g['round']=4;ncheck(in_array(2011,Scenes::eligible($g),true),'Regra determinística de reserva confirma cena');
+$g=ng('pre_jogo');$g['matches'][Game::currentIndex($g)]['lineup']='';$g['matches'][Game::currentIndex($g)]['squad_status']=SquadStatus::evaluate($g,null,['roll_related'=>0.01,'roll_starter'=>0.01]);ncheck(!in_array(2011,Scenes::eligible($g),true),'Titular escalado não recebe cena de reserva');$g['matches'][Game::currentIndex($g)]['squad_status']=SquadStatus::evaluate($g,null,['roll_related'=>0.01,'roll_starter'=>0.99]);ncheck(in_array(2011,Scenes::eligible($g),true),'Decisão esportiva de reserva confirma cena de banco');
 $matrix=[];
 $reachability=[];
 foreach($new as $id=>$scene){
@@ -31,7 +31,7 @@ foreach($new as $id=>$scene){
  $i=Game::currentIndex($g);$m=&$g['matches'][$i];
  if(isset($gate['home_away'])){if(($m['home']===$g['club'])!==($gate['home_away']==='home')){[$m['home'],$m['away']]=[$m['away'],$m['home']];}}
  if(isset($gate['score_state'])){$d=match($gate['score_state']){'ganhando'=>1,'perdendo'=>-1,default=>0};$home=$m['home']===$g['club'];$m[$home?'hg':'ag']=max(0,$d);$m[$home?'ag':'hg']=max(0,-$d);}
- if(!empty($gate['bench'])){$m['lineup']='reserva';if($scene['stage']==='pre_jogo')$g['round']=4;if($scene['stage']==='partida'){$m['participation_state']=MatchParticipation::STATE_ON_FIELD;$m['sub_in_recorded']=true;}}
+ if(!empty($gate['bench'])){$m['lineup']='reserva';if($scene['stage']==='pre_jogo')$m['squad_status']=SquadStatus::evaluate($g,$m,['roll_related'=>0.01,'roll_starter'=>0.99]);if($scene['stage']==='partida'){$m['participation_state']=MatchParticipation::STATE_ON_FIELD;$m['sub_in_recorded']=true;}}
  foreach(['goals','cards','assists','shots','completed','tackles'] as $stat)if(isset($gate['own_'.$stat.'_min']))$m['stats'][$stat]=$gate['own_'.$stat.'_min'];
  foreach(['injury_risk_min'=>'risco_lesao','disciplinary_risk_min'=>'risco_cartao'] as $key=>$state)if(isset($gate[$key]))$g['states'][$state]=$gate[$key];
  if(isset($gate['played_minutes_max']))$m['stats']['minutes']=$gate['played_minutes_max'];
@@ -55,7 +55,7 @@ foreach(Rules::POSITIONS as $p){
  $g=ng('partida',$p);$i=Game::currentIndex($g);$g['matches'][$i]['entry']=80;ncheck(Scenes::eligible($g)===[],'Banco sem bola '.$p);Scenes::prepare($g);ncheck(empty($g['active_situation']),'Banco sem cena em campo '.$p);
  $g=ng('partida',$p);$g['matches'][Game::currentIndex($g)]['exit']=60;ncheck(Scenes::eligible($g)===[],'Substituído sem cena em campo '.$p);
  foreach(['boa','ruim'] as $form){$g=ng('fim_semana',$p);$g['matches'][Game::currentIndex($g)]['stats']['rating']=$form==='boa'?8:5;$ctx=NarrativeContext::values($g);ncheck(($ctx['recent_form']??null)===$form,'Forma vem de nota realmente salva');$matrix[]=['position'=>$p,'stage'=>'fim_semana','scenario'=>'forma_'.$form,'eligible'=>count(Scenes::eligible($g)),'modules'=>array_count_values(array_map(fn($id)=>$catalog[$id]['module'],Scenes::eligible($g)))];}
- $g=ng('pre_jogo',$p);$g['round']=4;$matrix[]=['position'=>$p,'stage'=>'pre_jogo','scenario'=>'reserva_confirmada_rodada4','eligible'=>count(Scenes::eligible($g)),'modules'=>array_count_values(array_map(fn($id)=>$catalog[$id]['module'],Scenes::eligible($g)))];
+ $g=ng('pre_jogo',$p);$g['matches'][Game::currentIndex($g)]['lineup']='';$g['matches'][Game::currentIndex($g)]['squad_status']=SquadStatus::evaluate($g,null,['roll_related'=>0.01,'roll_starter'=>0.99]);$matrix[]=['position'=>$p,'stage'=>'pre_jogo','scenario'=>'reserva_confirmada_squad_status','eligible'=>count(Scenes::eligible($g)),'modules'=>array_count_values(array_map(fn($id)=>$catalog[$id]['module'],Scenes::eligible($g)))];
 }
 $g=ng('treino');$s=reset($new);$g['active_situation']=['id'=>$s['id'],'key'=>Scenes::key($g),'snapshot'=>$s];$g['active_situation']['snapshot']['text']='Texto congelado de uma versão editorial anterior.';ncheck(Scenes::current($g)['text']==='Texto congelado de uma versão editorial anterior.','Snapshot prevalece sobre arquivo editado');$copy=$g;Scenes::prepare($g);ncheck($g===$copy,'Reload mantém seed/snapshot');
 foreach(['treino','pre_jogo','partida','fim_semana'] as $stage){$g=ng($stage);$fallback=NarrativeSelection::select($g,[],$catalog);ncheck(NarrativeCatalog::validate($fallback['snapshot'])===[],'Fallback neutro válido '.$stage);ncheck($fallback['selection']['fallback']===['pool_vazio_neutro'],'Fallback explicitamente auditado');}

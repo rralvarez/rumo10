@@ -21,13 +21,13 @@ final class NarrativeCatalog {
   if(!is_int($s['weight']) || $s['weight']<1 || $s['weight']>100 || !in_array($s['rarity'],['common','rare'],true) || !is_int($s['cooldown']) || $s['cooldown']<1 || $s['cooldown']>20)$errors[]='frequência';
   $tags=['fundamento','coletivo','ataque','defesa','transicao','bola_parada','pressao','recuperacao','imprensa','vida_pessoal','fair_play','concentracao','finalizacao','comunicacao'];
   if(!is_array($s['tags']) || !$s['tags'] || array_diff($s['tags'],$tags))$errors[]='tags';
-  $gates=['positions_allow','positions_deny','home_away','score_state','margin_max','minute_min','minute_max','played_minutes_min','played_minutes_max','starter','bench','bench_confirmed','finished','injury_risk_min','disciplinary_risk_min','recent_form','own_goals_min','own_goals_max','own_cards_min','own_assists_min','own_shots_min','own_completed_min','own_tackles_min','exit_reason','future_competition',...NarrativeContext::UNSUPPORTED];
+  $gates=['positions_allow','positions_deny','home_away','score_state','margin_max','minute_min','minute_max','played_minutes_min','played_minutes_max','starter','bench','bench_confirmed','related','finished','injury_risk_min','disciplinary_risk_min','recent_form','own_goals_min','own_goals_max','own_cards_min','own_assists_min','own_shots_min','own_completed_min','own_tackles_min','exit_reason','future_competition',...NarrativeContext::UNSUPPORTED];
   if(!is_array($s['gating']))return [...$errors,'gating não é objeto'];
   foreach($s['gating'] as $k=>$v){
    if(!in_array($k,$gates,true)){$errors[]='gating desconhecido '.$k;continue;}
    if((in_array($k,NarrativeContext::UNSUPPORTED,true) || $k==='future_competition') && $s['enabled'])$errors[]='fonte não modelada ativa '.$k;
    if(in_array($k,['positions_allow','positions_deny'],true) && (!is_array($v) || !$v || array_diff($v,Rules::POSITIONS)))$errors[]='posição';
-   if(in_array($k,['starter','bench','bench_confirmed','finished'],true) && !is_bool($v))$errors[]='booleano '.$k;
+   if(in_array($k,['starter','bench','bench_confirmed','related','finished'],true) && !is_bool($v))$errors[]='booleano '.$k;
    if(in_array($k,['minute_min','minute_max','margin_max','played_minutes_min','played_minutes_max','injury_risk_min','disciplinary_risk_min','own_goals_min','own_goals_max','own_cards_min','own_assists_min','own_shots_min','own_completed_min','own_tackles_min'],true) && (!is_int($v) || $v<0 || $v>100))$errors[]='limite '.$k;
    if($k==='exit_reason' && !in_array($v,['injury','fatigue','red'],true))$errors[]='motivo de saída';
    if($k==='score_state' && !in_array($v,['ganhando','empatando','perdendo'],true))$errors[]='placar';

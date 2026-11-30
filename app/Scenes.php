@@ -11,10 +11,18 @@ final class Scenes {
         foreach(NarrativeCatalog::all() as $id=>$s){if(isset($all[$id]))throw new LogicException('ID narrativo colide com legado');$all[$id]=$s;}
         return $all;
     }
-    private static function bench(array $g): bool {return $g['states']['energia']<40 || $g['states']['confianca_treinador']<35 || $g['round']%4===0;}
     public static function key(array $g): string {
         $minute=0;if($g['stage']==='partida')$minute=$g['matches'][Game::currentIndex($g)]['minute'];
-        return $g['season'].':'.$g['round'].':'.$g['stage'].':'.$minute;
+        $base=$g['season'].':'.$g['round'].':'.$g['stage'].':'.$minute;
+        $cid=(string)($g['competition_id']??'');
+        return ($cid!=='' && $cid!=='legacy')?$base.':'.$cid:$base;
+    }
+    private static function matchesActiveKey(array $g,string $activeKey): bool {
+        if($activeKey==='')return false;
+        if($activeKey===self::key($g))return true;
+        $minute=0;if(($g['stage']??'')==='partida')$minute=$g['matches'][Game::currentIndex($g)]['minute'];
+        $legacyKey=$g['season'].':'.$g['round'].':'.$g['stage'].':'.$minute;
+        return $activeKey===$legacyKey;
     }
     public static function eligible(array $g): array {
         if(!in_array($g['stage'],['treino','pre_jogo','partida','fim_semana'],true))return [];
@@ -30,7 +38,8 @@ final class Scenes {
             if($g['stage']==='pre_jogo' && in_array($id,[6,1200,1201],true) && empty($context['bench']))continue;
             if($id===1051 && empty($context['team_results_bad']))continue;
             if($id===1075 && empty($context['last_performance_bad']))continue;
-            if($g['stage']==='pre_jogo' && (bool)($s['bench']??($id===6))!==self::bench($g))continue;
+            if($g['stage']==='pre_jogo' && empty($context['related']) && in_array($id,[4,5,1050,1057,1059,1061,1062,1063,1068,1069,1073,1079,1081,1085,1089,1095,1096,1097],true))continue;
+            if($g['stage']==='pre_jogo' && (bool)($s['bench']??($id===6))!==!empty($context['bench']))continue;
             if(in_array($id,[10,11],true))continue; // Não presumir patrocinador ou rival confirmado.
             if($g['stage']==='partida') {
                 if($id===7 && ($m['minute']!==80 || $m['hg']!==$m['ag']))continue;
@@ -44,10 +53,47 @@ final class Scenes {
             $pool[]=$id;
         }return $pool;
     }
+    public static function isActivePreMatchSceneCompatible(array $g,array $active): bool {
+        if(($g['stage']??'')!=='pre_jogo')return true;
+        $impediment=class_exists('SquadStatus')?SquadStatus::checkAbsoluteImpediment($g):['blocked'=>false];
+        $status=class_exists('SquadStatus')?SquadStatus::read($g):null;
+        $effectivelyAvailable=!$impediment['blocked'] && ($status===null || !empty($status['available']));
+        $effectivelyRelated=$effectivelyAvailable && ($status===null || !empty($status['related']));
+        $id=(int)($active['id']??0);
+        if(!$effectivelyRelated && in_array($id,[4,5,6,1200,1201,1050,1057,1059,1061,1062,1063,1068,1069,1073,1079,1081,1085,1089,1095,1096,1097],true))return false;
+        if($id>=2000){
+            $catalogScene=self::catalog()[$id]??null;
+            $s=$active['snapshot']??$catalogScene;
+            if($s){
+                // Aplica o gating vigente do catálogo mesmo quando o snapshot antigo possui gating vazio
+                if($catalogScene && !empty($catalogScene['gating'])){
+                    $s['gating']=array_replace($s['gating']??[],$catalogScene['gating']);
+                }
+                $ctx=NarrativeContext::values($g);
+                $ctx['available']=$effectivelyAvailable;
+                $ctx['related']=$effectivelyRelated;
+                if(!$effectivelyRelated){
+                    $ctx['starter']=false;
+                    $ctx['bench']=false;
+                    $ctx['bench_confirmed']=false;
+                }
+                if(!NarrativeContext::allows($s,$g,$ctx))return false;
+            }
+        }
+        return true;
+    }
     public static function prepare(array &$g): void {
         $g['story_seed']??=bin2hex(random_bytes(16));$key=self::key($g);
+        if(($g['stage']??'')==='pre_jogo' && class_exists('SquadStatus') && !empty($g['matches'])){
+            try{$preIdx=Game::currentIndex($g);SquadStatus::revalidateBeforeMatch($g['matches'][$preIdx],$g);}catch(LogicException){SquadStatus::materialize($g);}
+        }
         if($g['stage']==='partida' && !MatchParticipation::canActOnField($g['matches'][Game::currentIndex($g)])){unset($g['active_situation']);return;}
-        if(($g['active_situation']['key']??'')===$key)return;
+        if(($g['active_situation']['key']??'')!=='' && self::matchesActiveKey($g,(string)$g['active_situation']['key'])){
+            if(($g['stage']??'')==='pre_jogo' && !self::isActivePreMatchSceneCompatible($g,$g['active_situation'])){
+                $g['invalidated_active_situation']=['id'=>$g['active_situation']['id']??0,'key'=>$g['active_situation']['key'],'reason'=>'absolute_impediment'];
+                unset($g['active_situation']);
+            }else{return;}
+        }
         $pool=self::eligible($g);
         if(!$pool && (!in_array($g['stage'],['treino','pre_jogo','partida','fim_semana'],true) || ($g['stage']==='partida' && empty(NarrativeContext::values($g)['on_field'])))){unset($g['active_situation']);return;}
         $selected=NarrativeSelection::select($g,$pool,self::catalog());$id=$selected['id'];
@@ -60,7 +106,8 @@ final class Scenes {
     }
     public static function current(array $g): ?array {
         if(($g['stage']??'')==='partida' && !MatchParticipation::canActOnField($g['matches'][Game::currentIndex($g)]))return null;
-        $active=$g['active_situation']??null;if(!$active || $active['key']!==self::key($g))return null;
+        $active=$g['active_situation']??null;if(!$active || !self::matchesActiveKey($g,(string)($active['key']??'')))return null;
+        if(($g['stage']??'')==='pre_jogo' && !self::isActivePreMatchSceneCompatible($g,$active))return null;
         if($active['id']>=2000){
             $s=$active['snapshot']??(self::catalog()[$active['id']]??null);
             if(!$s)return null;
