@@ -47,12 +47,20 @@ final class UpdatePolicy {
   foreach(array_unique(array_merge(array_keys($old['files']),array_keys($new['files']))) as $p){
    if(($old['files'][$p]??null)===($new['files'][$p]??null))continue;$changed[]=$p;
    if(!isset($new['files'][$p])){
-    if(in_array($p,$allowedDeletions,true)){if($class==='A')$class='B';continue;}
+    if(!str_starts_with($p,'database/scenes/') && in_array($p,$allowedDeletions,true)){if($class==='A')$class='B';continue;}
     $class='C';$reasons[]='destructive/protected contract: '.$p;continue;
    }
    if(protectedPath($p)){$class='C';$reasons[]='destructive/protected contract: '.$p;continue;}
    if(preg_match('#^(?:publisher|bin|deploy)/#iD',$p)===1 || preg_match('#(?:^|/)(?:\.htaccess|\.user\.ini)$#iD',$p)===1){
     $class='C';$reasons[]='hard protected infrastructure path: '.$p;continue;
+   }
+   // Enforce narrative authorization and validation obligation independently of
+   // protected_contract_paths / allowed_protected_paths / main_automation.
+   if(str_starts_with($p,'database/scenes/')){
+    if(preg_match('#^database/scenes/[a-z0-9_-]+\.json$#D',$p)!==1 || !in_array($p,$authorizedNarrativeCatalogs,true)){
+     $class='C';$reasons[]='unauthorized narrative path: '.$p;continue;
+    }
+    $narrativeCatalogs[]=$p;
    }
    // The public entrypoint is never a routine deploy path. An exact, private
    // from/to transition must explicitly permit it before Class B assessment.
@@ -89,7 +97,7 @@ final class UpdatePolicy {
       $class='C';$reasons[]='unapproved database change: '.$p;
      }
     } elseif(preg_match('#^database/scenes/[a-z0-9_-]+\.json$#D',$p)===1 && in_array($p,$authorizedNarrativeCatalogs,true)){
-     $narrativeCatalogs[]=$p;
+     if(!in_array($p,$narrativeCatalogs,true))$narrativeCatalogs[]=$p;
     } else {
      $class='C';$reasons[]='unauthorized database path: '.$p;
     }

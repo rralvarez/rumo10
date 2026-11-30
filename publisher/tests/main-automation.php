@@ -372,6 +372,117 @@ try{
     $badArt=array_replace($okArt,['id'=>302,'digest'=>'sha256:'.$badSha]);
     $stBad=$polPub->stage($badTar,$okRun,$badArt,$okJobs,$badEnv);
     check(rejects(fn()=>$polPub->inspectPrep($stBad['stage']),'Invalid narrative catalog JSON'),'Manual route without main_automation rejects invalid P01');
+
+    // G3-P01: Classification matrix (Cases 01..08) & effective semantic validation in exact protected transition
+    $protPolicy=$g2Policy;
+    $protPolicy['protected_contract_paths']=['database/scenes/p01.json','app/Repository.php'];
+    $protPolicy['authorized_transitions']=[$parent.':'.$sha=>[
+        'label'=>'Protected P01 transition','from_release'=>$parent,'to_release'=>$sha,
+        'requires_full_drain'=>true,'allowed_protected_paths'=>['database/scenes/p01.json','app/Repository.php'],
+        'allowed_deletions'=>['database/scenes/p01.json'],
+    ]];
+    // Case 02: P01 protected & authorized by exact transition -> Class B + narrative_catalogs includes P01 + full drain
+    $c02=UpdatePolicy::assess($narrBase,['files'=>array_replace($narrBase['files'],['database/scenes/p01.json'=>'p1-new'])],$protPolicy,$jobs,$parent,$sha);
+    check($c02['class']==='B' && $c02['narrative_catalogs']===['database/scenes/p01.json'] && $c02['requires_full_drain']===true && $c02['transition_from']===$parent && $c02['transition_to']===$sha,'G3 Case 02: protected P01 in exact transition is Class B with narrative_catalogs');
+    // Case 03: P01 protected without exact transition -> Class C
+    $c03=UpdatePolicy::assess($narrBase,['files'=>array_replace($narrBase['files'],['database/scenes/p01.json'=>'p1-new'])],$protPolicy,$jobs);
+    check($c03['class']==='C','G3 Case 03: protected P01 without exact transition is Class C');
+    // Case 04: Unauthorized catalog (t01.json) even in protected_contract_paths + allowed_protected_paths -> Class C
+    $t01Prot=$protPolicy;$t01Prot['protected_contract_paths'][]='database/scenes/t01.json';
+    $t01Prot['authorized_transitions'][$parent.':'.$sha]['allowed_protected_paths'][]='database/scenes/t01.json';
+    $c04=UpdatePolicy::assess($narrBase,['files'=>array_replace($narrBase['files'],['database/scenes/t01.json'=>'t1-new'])],$t01Prot,$jobs,$parent,$sha);
+    check($c04['class']==='C','G3 Case 04: unauthorized catalog t01.json rejected even via allowed_protected_paths');
+    // Case 05: RumoHub with exact transition -> empty allowlist, Class C
+    $c05=UpdatePolicy::assess($narrBase,['files'=>array_replace($narrBase['files'],['database/scenes/p01.json'=>'p1-new'])],$protPolicy,$jobs,$parent,$sha,[],MainAutomation::authorizedNarrativeCatalogs([],'rumohub'));
+    check($c05['class']==='C','G3 Case 05: RumoHub inherits zero narrative authorization even in exact transition');
+    // Case 06: Combined change (P01 + protected app/Repository.php) -> Class B + narrative_catalogs
+    $c06=UpdatePolicy::assess(array_replace($narrBase['files'],['app/Repository.php'=>'r1'])===[]?[]:['files'=>array_replace($narrBase['files'],['app/Repository.php'=>'r1'])],['files'=>array_replace($narrBase['files'],['database/scenes/p01.json'=>'p1-new','app/Repository.php'=>'r2'])],$protPolicy,$jobs,$parent,$sha);
+    check($c06['class']==='B' && $c06['narrative_catalogs']===['database/scenes/p01.json'] && $c06['requires_full_drain']===true,'G3 Case 06: combined protected change preserves Class B and narrative_catalogs');
+    // Case 07: Unchanged P01 -> no artificial catalog or change
+    $c07=UpdatePolicy::assess($narrBase,$narrBase,$protPolicy,$jobs,$parent,$sha);
+    check($c07['changed']===[] && $c07['narrative_catalogs']===[],'G3 Case 07: unchanged catalog produces empty changed and narrative_catalogs');
+    // Case 08: Deletion (even if listed in allowed_deletions) and non-canonical path -> Class C
+    $c08Del=UpdatePolicy::assess($narrBase,['files'=>array_diff_key($narrBase['files'],['database/scenes/p01.json'=>true])],$protPolicy,$jobs,$parent,$sha);
+    $c08NonCanon=UpdatePolicy::assess($narrBase,['files'=>array_replace($narrBase['files'],['database/scenes/P01.json'=>'p1-new'])],$protPolicy,$jobs,$parent,$sha);
+    check($c08Del['class']==='C' && $c08NonCanon['class']==='C' && rejects(fn()=>UpdatePolicy::assess($narrBase,['files'=>array_replace($narrBase['files'],['database/scenes/../p01.json'=>'p1-new'])],$protPolicy,$jobs,$parent,$sha),'Unsafe archive path'),'G3 Case 08: catalog deletion, non-canonical and traversal paths rejected');
+
+    // G3 Section 9: Effective semantic validation (valid vs semantically invalid P01 with coherent hashes) in exact protected Class B transition (prepare + recovery forward)
+    unset($polPub);
+    $invDigestFn=static function(array $files):string{$f=array_filter($files,fn($p)=>!Rumo\Publisher\protectedPath($p),ARRAY_FILTER_USE_KEY);ksort($f,SORT_STRING);return hash('sha256',json_encode($f,JSON_THROW_ON_ERROR|JSON_UNESCAPED_SLASHES));};
+    file_put_contents($g2Tmp.'/current/build-manifest.json',json_encode(['commit'=>$parent,'checksums'=>$oldMan],JSON_UNESCAPED_SLASHES));
+    file_put_contents($g2Tmp.'/private/installed.json',json_encode(['commit'=>$parent,'functional_commit'=>$parent,'run_number'=>1,'artifact_id'=>42,'package_sha256'=>str_repeat('a',64),'manifest_sha256'=>hash_file('sha256',$g2Tmp.'/current/release.json'),'build_manifest_sha256'=>hash_file('sha256',$g2Tmp.'/current/build-manifest.json'),'data_contracts'=>['rumo10-development-v3']]));
+    $semBadScene=$g2ValidScene;$semBadScene['gating']=['unknown_gate'=>true];
+    $semBadFiles=array_replace($baseFiles,['database/scenes/p01.json'=>json_encode([$semBadScene],JSON_THROW_ON_ERROR)]);
+    $semBadTar=$g2Tmp.'/sem_bad.tar.gz';
+    $semBadSha=$mkTar($semBadTar,$semBadFiles);
+    $okFilesMap=array_replace($baseFiles,['database/scenes/p01.json'=>$g2ValidJson]);
+    $okFilesHashes=array_map(fn($b)=>hash('sha256',$b),$okFilesMap);
+    $semBadHashes=array_map(fn($b)=>hash('sha256',$b),$semBadFiles);
+
+    $protCfg=$g2CfgBase+['backup_roots'=>['installed'=>$g2Tmp.'/private/installed.json'],'update_policy'=>[
+        'schema'=>'rumo-update-policy-v1',
+        'protected_contract_paths'=>['database/scenes/p01.json'],
+        'approved_incremental_migrations'=>[],
+        'authorized_releases'=>[
+            $parent=>['authorized_build_commits'=>[$parent],'mandatory_files'=>['app/bootstrap.php'=>$oldMan['app/bootstrap.php']],'requires_migration'=>[],'runtime_inventory_sha256'=>$invDigestFn($oldMan)],
+            $sha=>['authorized_build_commits'=>[$sha],'mandatory_files'=>['app/bootstrap.php'=>$okFilesHashes['app/bootstrap.php']],'requires_migration'=>[],'runtime_inventory_sha256'=>$invDigestFn($okFilesHashes)],
+            $head=>['authorized_build_commits'=>[$head],'mandatory_files'=>['app/bootstrap.php'=>$semBadHashes['app/bootstrap.php']],'requires_migration'=>[],'runtime_inventory_sha256'=>$invDigestFn($semBadHashes)],
+        ],
+        'authorized_transitions'=>[
+            $parent.':'.$sha=>['label'=>'Valid protected P01','from_release'=>$parent,'to_release'=>$sha,'requires_full_drain'=>true,'allowed_protected_paths'=>['database/scenes/p01.json'],'allowed_deletions'=>[]],
+            $parent.':'.$head=>['label'=>'Semantically invalid protected P01','from_release'=>$parent,'to_release'=>$head,'requires_full_drain'=>true,'allowed_protected_paths'=>['database/scenes/p01.json'],'allowed_deletions'=>[]],
+        ],
+    ]];
+    $protPub=new class($protCfg) extends Publisher {
+        protected function assertWriterDrain():void{}
+        protected function assertBackupPrerequisites(bool $skipAutomaticDbBackup=false):void{}
+        protected function hook(string $name,array $request):array{
+            return match($name){
+                'preflight'=>['ok'=>true,'legacy_publishers_fenced'=>true,'source_unchanged'=>true],
+                'fence'=>['ok'=>true,'legacy_publishers_fenced'=>true],
+                'maintenance'=>['ok'=>true,'http_status'=>503,'writes_blocked'=>true,'inflight_writers'=>0,'new_requests_blocked'=>true,'publisher_exclusive'=>true],
+                'backup'=>(static function()use($request):array{
+                    $df=($request['backup']??sys_get_temp_dir()).'/db.sql';
+                    file_put_contents($df,'-- synthetic');
+                    return ['ok'=>true,'preflight'=>true,'full_data_tested'=>true,'consistent'=>true,'restore_tested'=>true,'attempt'=>$request['attempt']??'','files'=>[$df=>hash('sha256','-- synthetic')]];
+                })(),
+                'smoke'=>['ok'=>true],
+                default=>['ok'=>true],
+            };
+        }
+        public function inspectPrep(string $s):array{return $this->prepareApply($s);}
+    };
+    $stProtOk=$protPub->stage($okTar,array_replace($okRun,['run_number'=>2]),array_replace($okArt,['id'=>304]),$okJobs,array_replace($okEnv,['run_number'=>2]));
+    $prepProtOk=$protPub->inspectPrep($stProtOk['stage']);
+    check($prepProtOk['assessment']['class']==='B' && $prepProtOk['assessment']['narrative_catalogs']===['database/scenes/p01.json'],'G3 Semantic 1: valid P01 in protected Class B transition passes prepareApply');
+
+    $semEnv=array_replace($okEnv,['commit'=>$head,'functional_commit'=>$head,'run_id'=>202,'run_number'=>3,'package_sha256'=>$semBadSha]);
+    $semRun=array_replace($okRun,['id'=>202,'run_number'=>3,'head_sha'=>$head]);
+    $semArt=array_replace($okArt,['id'=>305,'name'=>'release-rumo10-'.$head,'digest'=>'sha256:'.$semBadSha,'workflow_run'=>['id'=>202,'head_sha'=>$head]]);
+    $semJobs=[['name'=>'compatibility','status'=>'completed','conclusion'=>'success','head_sha'=>$head,'run_id'=>202,'_requested_attempt'=>1,'steps'=>[['conclusion'=>'success']]]];
+    $stProtBad=$protPub->stage($semBadTar,$semRun,$semArt,$semJobs,$semEnv);
+    check(rejects(fn()=>$protPub->inspectPrep($stProtBad['stage']),'gating desconhecido unknown_gate'),'G3 Semantic 2: semantically invalid P01 in protected Class B transition rejected by prepareApply');
+
+    // G3 Semantic 3 & 4: recovery forward on valid vs semantically invalid P01 in protected Class B transition
+    $protApply=$protPub->apply($stProtOk['stage']);
+    check($protApply['state']==='validated','G3 Semantic 3a: valid protected Class B transition applied');
+    $jRec=json_decode(file_get_contents($g2Tmp.'/private/journal.json'),true);
+    $jRec['state']='promoting-manifest';
+    $jRec['backup_receipt']=['mode'=>'local-files-only','policy'=>'operator-managed-before-merge','database_exported'=>false,'files'=>[$g2Tmp.'/private/installed.json'=>hash_file('sha256',$g2Tmp.'/private/installed.json')]];
+    file_put_contents($g2Tmp.'/private/journal.json',json_encode($jRec));
+    file_put_contents($g2Tmp.'/control/deployment.lock',$jRec['lock_bytes']);
+    $recOk=$protPub->recover();
+    check($recOk['state']==='validated','G3 Semantic 3b: valid protected Class B transition succeeds in recovery forward');
+
+    // Semantic invalid in recovery forward (coherent package/hashes in stage, journal & lock preserved on failure)
+    $jBadRec=$jRec;
+    $jBadRec['stage']=$stProtBad['stage'];
+    $jBadRec['candidate']=$stProtBad;
+    $jBadRec['state']='promoting-manifest';
+    file_put_contents($g2Tmp.'/private/journal.json',json_encode($jBadRec));
+    file_put_contents($g2Tmp.'/control/deployment.lock',$jBadRec['lock_bytes']);
+    check(rejects(fn()=>$protPub->recover(),'gating desconhecido unknown_gate'),'G3 Semantic 4: semantically invalid P01 rejected in recovery forward');
+    check(is_file($g2Tmp.'/control/deployment.lock') && json_decode(file_get_contents($g2Tmp.'/private/journal.json'),true)['state']==='promoting-manifest','G3 Semantic 4b: lock and journal preserved on recovery validation failure');
 }finally{
     $rm=static function(string $dir)use(&$rm):void{if(!is_dir($dir))return;foreach(scandir($dir)?:[] as $e){if($e==='.'||$e==='..')continue;$p=$dir.'/'.$e;is_dir($p)?$rm($p):@unlink($p);}@rmdir($dir);};
     $rm($g2Tmp);
