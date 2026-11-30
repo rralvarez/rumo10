@@ -315,6 +315,56 @@ try {
         && (int)($r5Load['matches'][$r5Idx]['stats']['minutes'] ?? 0) === 24,
         'R5 PDO combinado: legado ambíguo + lineup ignorado + chave R2 + suspensão mantém suspended válido, lineup bruto e 24 minutos após reload e rematerialização'
     );
+
+    // 13. R6 (R5-A06-01): Snapshot legado ambíguo contraditório (starter/bench) em r5-clean-cut-0 sem cena ativa é rejeitado e não vira STARTING/ON_BENCH
+    foreach ([SquadStatus::DECISION_STARTER, SquadStatus::DECISION_BENCH] as $badDecR6) {
+        $repo1->query('INSERT INTO rumo10_contas(email, senha_hash) VALUES(?, ?)', [
+            'u1-pdo-r6-' . $badDecR6 . '-' . bin2hex(random_bytes(4)) . '@example.invalid',
+            password_hash(bin2hex(random_bytes(16)), PASSWORD_DEFAULT),
+        ]);
+        $accR6 = (int)$pdo1->lastInsertId();
+        $gR6 = Game::create('PDO R6 ' . $badDecR6, 'São Paulo', 'SP', 'meia', 'Santos-SP');
+        $gR6['story_seed'] = 'r5-clean-cut-0';
+        $gR6['stage'] = 'pre_jogo';
+        $gR6['active_situation'] = null;
+        $r6Idx = Game::currentIndex($gR6);
+        // Garante corte esportivo ordinário (not_selected) antes de injetar contradição R5-A06-01
+        SquadStatus::materialize($gR6, ['roll_related' => 0.99, 'roll_starter' => 0.99]);
+        $gR6['matches'][$r6Idx]['squad_status'] = [
+            'contract_version' => SquadStatus::CONTRACT_VERSION,
+            'match_key' => SquadStatus::matchKey($gR6, $gR6['matches'][$r6Idx]),
+            'hierarchy' => 'Reserva eventual',
+            'decision' => $badDecR6,
+            'lineup' => 'não relacionado',
+            'available' => false,
+            'related' => false,
+            'starter' => false,
+            'bench' => false,
+            'reasons' => ['legacy_ambiguous_participation_preserved'],
+            'related_probability' => 0.0,
+            'starter_probability' => 0.0,
+            'sub_probability' => 0.0,
+            'signals' => ['legacy_ambiguous' => true],
+            'evaluated_at' => '2026-11-30T00:00:00Z',
+        ];
+        $repo1->create($accR6, $gR6);
+
+        $r6LoadedBefore = $repo2->load($accR6);
+        $r6SnapBefore = $r6LoadedBefore['matches'][$r6Idx]['squad_status'] ?? null;
+        pdoU1Check(
+            SquadStatus::isValidSnapshot($r6SnapBefore, SquadStatus::compatibleMatchKeys($r6LoadedBefore, $r6LoadedBefore['matches'][$r6Idx])) === false,
+            "R6 PDO ({$badDecR6}): snapshot contraditório persistido é rejeitado após reload em PDO2"
+        );
+
+        $r6Key = bin2hex(random_bytes(32));
+        $repo1->command($accR6, 'choice', ['option' => 0], $r6Key, 0);
+        $r6LoadedAfter = $repo2->load($accR6);
+        $r6StateAfter = $r6LoadedAfter['matches'][$r6Idx]['participation_state'] ?? '';
+        pdoU1Check(
+            $r6StateAfter === MatchParticipation::STATE_NOT_SELECTED,
+            "R6 PDO ({$badDecR6}): fluxo oficial converge para NOT_SELECTED (obtido: {$r6StateAfter}) e não materializa STARTING/ON_BENCH"
+        );
+    }
 } finally {
     $rootPdo->exec("DROP DATABASE IF EXISTS `{$targetDb}`");
 }

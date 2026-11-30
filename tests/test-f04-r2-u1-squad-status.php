@@ -852,6 +852,105 @@ foreach (['energy' => ['energia', 1], 'risk' => ['risco_lesao', 95], 'susp' => [
     u1Check($subId !== 4 && $curSub !== null && (int)$curSub['id'] === $subId && Scenes::isActivePreMatchSceneCompatible($gP4, $gP4['active_situation']), "R5-P04 ({$p4Kind}): chamada direta a Scenes::prepare seleciona substituta compatível ({$subId})");
 }
 
+// =========================================================================
+// 10. R6: Matriz de Validação do Achado R5-A06-01 (Legado Ambíguo)
+// =========================================================================
+echo "10. Validando matriz de validação R6 (R5-A06-01)...\n";
+
+$mkR6Base = function (string $decision, array $overrides = []) use ($mkValid): array {
+    $snap = [
+        'contract_version' => SquadStatus::CONTRACT_VERSION,
+        'match_key' => $mkValid,
+        'hierarchy' => 'Reserva eventual',
+        'decision' => $decision,
+        'lineup' => 'não relacionado',
+        'available' => false,
+        'related' => false,
+        'starter' => false,
+        'bench' => false,
+        'related_probability' => 0.0,
+        'starter_probability' => 0.0,
+        'sub_probability' => 0.0,
+        'reasons' => ['legacy_ambiguous_participation_preserved'],
+        'signals' => ['legacy_ambiguous' => true],
+        'evaluated_at' => '2026-11-30T00:00:00Z',
+    ];
+    return array_replace($snap, $overrides);
+};
+
+// 1) Ambíguo + starter -> REJEITADO
+u1Check(SquadStatus::isValidSnapshot($mkR6Base(SquadStatus::DECISION_STARTER), $mkValid) === false, 'R6 Matriz 1: legado ambíguo + starter rejeitado');
+// 2) Ambíguo + bench -> REJEITADO
+u1Check(SquadStatus::isValidSnapshot($mkR6Base(SquadStatus::DECISION_BENCH), $mkValid) === false, 'R6 Matriz 2: legado ambíguo + bench rejeitado');
+// 3) Ambíguo + not_selected coerente -> ACEITO
+u1Check(SquadStatus::isValidSnapshot($mkR6Base(SquadStatus::DECISION_NOT_SELECTED, ['lineup' => 'indefinido']), $mkValid) === true, 'R6 Matriz 3: legado ambíguo + not_selected coerente (indefinido) aceito');
+u1Check(SquadStatus::isValidSnapshot($mkR6Base(SquadStatus::DECISION_NOT_SELECTED, ['lineup' => 'não relacionado']), $mkValid) === true, 'R6 Matriz 3b: legado ambíguo + not_selected coerente (não relacionado) aceito');
+// 4) Ambíguo + impedimento físico legítimo -> ACEITO
+u1Check(SquadStatus::isValidSnapshot($mkR6Base(SquadStatus::DECISION_NOT_SELECTED, [
+    'override_reason' => 'post_scene_impediment_revalidated',
+    'original_decision' => SquadStatus::DECISION_NOT_SELECTED,
+    'reasons' => ['legacy_ambiguous_participation_preserved', 'low_energy', 'post_scene_impediment_revalidated'],
+]), $mkValid) === true, 'R6 Matriz 4: legado ambíguo + impedimento físico legítimo aceito');
+// 5) Ambíguo + suspended legítimo -> ACEITO
+u1Check(SquadStatus::isValidSnapshot($mkR6Base(SquadStatus::DECISION_SUSPENDED, [
+    'lineup' => 'suspenso',
+    'override_reason' => 'post_scene_impediment_revalidated',
+    'original_decision' => SquadStatus::DECISION_NOT_SELECTED,
+    'reasons' => ['legacy_ambiguous_participation_preserved', 'suspended_competition', 'post_scene_impediment_revalidated'],
+    'signals' => ['legacy_ambiguous' => true, 'revalidated_suspended' => true],
+]), $mkValid) === true, 'R6 Matriz 5: legado ambíguo + suspended legítimo aceito');
+// 6) Ambíguo + suspended contraditório (sem prova de suspensão/revalidação) -> REJEITADO
+u1Check(SquadStatus::isValidSnapshot($mkR6Base(SquadStatus::DECISION_SUSPENDED, ['lineup' => 'suspenso']), $mkValid) === false, 'R6 Matriz 6: legado ambíguo + suspended sem prova rejeitado');
+// 7) Ambíguo + flags positivas -> REJEITADO
+foreach (['available', 'related', 'starter', 'bench'] as $posFlag) {
+    u1Check(SquadStatus::isValidSnapshot($mkR6Base(SquadStatus::DECISION_NOT_SELECTED, [$posFlag => true]), $mkValid) === false, "R6 Matriz 7: legado ambíguo + flag positiva ({$posFlag}=true) rejeitado");
+}
+// 8) Ambíguo + tentativa de contorno por override_reason/post_scene_impediment_revalidated com starter/bench -> REJEITADO
+foreach ([SquadStatus::DECISION_STARTER, SquadStatus::DECISION_BENCH] as $bypassDec) {
+    u1Check(SquadStatus::isValidSnapshot($mkR6Base($bypassDec, [
+        'override_reason' => 'post_scene_impediment_revalidated',
+        'original_decision' => SquadStatus::DECISION_NOT_SELECTED,
+        'reasons' => ['legacy_ambiguous_participation_preserved', 'post_scene_impediment_revalidated'],
+    ]), $mkValid) === false, "R6 Matriz 8: tentativa de contorno com {$bypassDec} + post_scene_impediment_revalidated rejeitada");
+}
+// 9 e 10) Snapshots ordinários (sem marcador legado ambíguo) continuam ACEITOS
+$gOrd = Game::create('R6_Ord', 'São Paulo', 'SP', 'meia', 'Santos-SP');
+$mkOrd = SquadStatus::matchKey($gOrd, $gOrd['matches'][Game::currentIndex($gOrd)]);
+$ordStarter = SquadStatus::evaluate($gOrd, null, ['roll_related' => 0.0, 'roll_starter' => 0.0]);
+$ordBench = SquadStatus::evaluate($gOrd, null, ['roll_related' => 0.0, 'roll_starter' => 0.99]);
+u1Check($ordStarter['decision'] === SquadStatus::DECISION_STARTER && SquadStatus::isValidSnapshot($ordStarter, $mkOrd) === true, 'R6 Matriz 9: snapshot ordinário starter aceito');
+u1Check($ordBench['decision'] === SquadStatus::DECISION_BENCH && SquadStatus::isValidSnapshot($ordBench, $mkOrd) === true, 'R6 Matriz 10: snapshot ordinário bench aceito');
+
+// Reprodução end-to-end r5-clean-cut-0 sem cena ativa: snapshot ambíguo contraditório não produz STARTING/ON_BENCH
+foreach ([SquadStatus::DECISION_STARTER, SquadStatus::DECISION_BENCH] as $badDec) {
+    $gCleanCut = Game::create('R6_CleanCut_' . $badDec, 'São Paulo', 'SP', 'meia', 'Santos-SP');
+    $gCleanCut['story_seed'] = 'r5-clean-cut-0';
+    $gCleanCut['stage'] = 'pre_jogo';
+    $gCleanCut['active_situation'] = null;
+    $ccIdx = Game::currentIndex($gCleanCut);
+    $ccMk = SquadStatus::matchKey($gCleanCut, $gCleanCut['matches'][$ccIdx]);
+    $gCleanCut['matches'][$ccIdx]['squad_status'] = [
+        'contract_version' => SquadStatus::CONTRACT_VERSION,
+        'match_key' => $ccMk,
+        'hierarchy' => 'Reserva eventual',
+        'decision' => $badDec,
+        'lineup' => 'não relacionado',
+        'available' => false,
+        'related' => false,
+        'starter' => false,
+        'bench' => false,
+        'reasons' => ['legacy_ambiguous_participation_preserved'],
+        'related_probability' => 0.0,
+        'starter_probability' => 0.0,
+        'sub_probability' => 0.0,
+        'signals' => ['legacy_ambiguous' => true],
+        'evaluated_at' => '2026-11-30T00:00:00Z',
+    ];
+    u1Check(SquadStatus::isValidSnapshot($gCleanCut['matches'][$ccIdx]['squad_status'], SquadStatus::compatibleMatchKeys($gCleanCut, $gCleanCut['matches'][$ccIdx])) === false, "R6 r5-clean-cut-0 ({$badDec}): snapshot contraditório rejeitado");
+    MatchParticipation::prepare($gCleanCut['matches'][$ccIdx], $gCleanCut, $gCleanCut['states']);
+    u1Check(($gCleanCut['matches'][$ccIdx]['participation_state'] ?? '') === MatchParticipation::STATE_NOT_SELECTED, "R6 r5-clean-cut-0 ({$badDec}): MatchParticipation::prepare converge para NOT_SELECTED");
+}
+
 echo "\n=======================================================\n";
 echo "RESULTADO R10-F04-R2-U1: {$passCount} PASS | {$failCount} FAIL\n";
 echo "=======================================================\n";

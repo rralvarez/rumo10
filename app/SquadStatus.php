@@ -342,12 +342,47 @@ final class SquadStatus {
         $lineup = $stored['lineup'] ?? '';
         $reasons = $stored['reasons'];
         $isLegacyAmbiguous = in_array('legacy_ambiguous_participation_preserved', $reasons, true);
-        if ($isLegacyAmbiguous && $decision === self::DECISION_NOT_SELECTED && !in_array('post_scene_impediment_revalidated', $reasons, true)) {
-            return $stored['available'] === false
-                && $stored['related'] === false
-                && $stored['starter'] === false
-                && $stored['bench'] === false
-                && in_array($lineup, ['indefinido', 'titular', 'reserva', 'banco', 'suspenso', 'não relacionado', 'nao_relacionado'], true);
+        if ($isLegacyAmbiguous) {
+            if (
+                $stored['available'] !== false
+                || $stored['related'] !== false
+                || $stored['starter'] !== false
+                || $stored['bench'] !== false
+            ) {
+                return false;
+            }
+            $hasRevalMarker = in_array('post_scene_impediment_revalidated', $reasons, true);
+            $hasOverrideMeta = ($stored['override_reason'] ?? '') === 'post_scene_impediment_revalidated'
+                && is_string($stored['original_decision'] ?? null)
+                && in_array($stored['original_decision'], self::VALID_DECISIONS, true);
+            $zeroProbs = (float)$stored['related_probability'] === 0.0
+                && (float)$stored['starter_probability'] === 0.0
+                && (float)$stored['sub_probability'] === 0.0;
+
+            if ($decision === self::DECISION_NOT_SELECTED) {
+                if (!$hasRevalMarker) {
+                    return in_array($lineup, ['indefinido', 'titular', 'reserva', 'banco', 'suspenso', 'não relacionado', 'nao_relacionado'], true);
+                }
+                $hasPhysicalCause = in_array('low_energy', $reasons, true) || in_array('high_injury_risk', $reasons, true);
+                return $hasOverrideMeta
+                    && $hasPhysicalCause
+                    && $zeroProbs
+                    && $lineup === 'não relacionado';
+            }
+
+            if ($decision === self::DECISION_SUSPENDED) {
+                $hasDiscCause = in_array('suspended_competition', $reasons, true);
+                $hasSuspSignal = !empty($signals['revalidated_suspended']) || !empty($signals['suspended']);
+                return $hasRevalMarker
+                    && $hasOverrideMeta
+                    && $hasDiscCause
+                    && $hasSuspSignal
+                    && $zeroProbs
+                    && $lineup === 'suspenso';
+            }
+
+            // Nunca aceitar starter ou bench em contrato marcado como legado ambíguo
+            return false;
         }
 
         $hasImpedimentReason = in_array('suspended_competition', $reasons, true)
