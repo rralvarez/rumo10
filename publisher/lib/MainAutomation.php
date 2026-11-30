@@ -156,7 +156,12 @@ final class MainAutomation {
      *
      * @return list<string>
      */
-    public static function authorizedNarrativeCatalogs(array $a): array {
+    public static function authorizedNarrativeCatalogs(array $a, string $project = 'rumo10'): array {
+        if ($project !== 'rumo10') {
+            need(!isset($a['authorized_narrative_catalogs']) || $a['authorized_narrative_catalogs'] === [],
+                'Narrative catalogs are only authorized for rumo10');
+            return [];
+        }
         $configured = $a['authorized_narrative_catalogs'] ?? self::AUTHORIZED_NARRATIVE_CATALOGS;
         need(is_array($configured), 'Invalid private authorized_narrative_catalogs configuration');
         $out = [];
@@ -168,8 +173,8 @@ final class MainAutomation {
         return array_keys($out);
     }
 
-    public static function isAuthorizedNarrativeCatalog(string $path, array $a = []): bool {
-        return in_array($path, self::authorizedNarrativeCatalogs($a), true);
+    public static function isAuthorizedNarrativeCatalog(string $path, array $a = [], string $project = 'rumo10'): bool {
+        return in_array($path, self::authorizedNarrativeCatalogs($a, $project), true);
     }
 
     public static function change(array $a,array $v,array $assessment): void {

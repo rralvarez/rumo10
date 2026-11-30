@@ -287,5 +287,95 @@ check($badMig['class']==='C','Unauthorized migration remains Class C');
 $badDel=UpdatePolicy::assess($narrBase,['files'=>array_diff_key($narrBase['files'],['database/scenes/p01.json'=>true])],$policy,$jobs);
 check($badDel['class']==='C','Catalog deletion remains Class C');
 
+// G2-P01: Project isolation (RumoHub never receives narrative catalog authorization)
+check(MainAutomation::authorizedNarrativeCatalogs([], 'rumo10')===['database/scenes/p01.json'],'rumo10 authorizes p01.json');
+check(MainAutomation::authorizedNarrativeCatalogs([], 'rumohub')===[],'rumohub receives empty narrative catalog allowlist');
+check(rejects(fn()=>MainAutomation::authorizedNarrativeCatalogs(['authorized_narrative_catalogs'=>['database/scenes/p01.json']], 'rumohub'),'only authorized for rumo10'),'rumohub rejects explicit narrative catalog config');
+$hubAssess=UpdatePolicy::assess($narrBase,['files'=>array_replace($narrBase['files'],['database/scenes/p01.json'=>'p1-new'])],$policy,$jobs,null,null,[],MainAutomation::authorizedNarrativeCatalogs([],'rumohub'));
+check($hubAssess['class']==='C','RumoHub narrative catalog change classified as Class C');
+
+// G2-P01: Alternative route (without main_automation) MUST validate narrative catalogs and reject routes lacking update_policy
+$g2Tmp=sys_get_temp_dir().'/r10-g2-'.bin2hex(random_bytes(8));
+mkdir($g2Tmp.'/current/database/scenes',0700,true);
+mkdir($g2Tmp.'/public',0700,true);
+mkdir($g2Tmp.'/private',0700,true);
+mkdir($g2Tmp.'/control',0700,true);
+try{
+    $baseFiles=['app/bootstrap.php'=>'<?php // b','app/PlayerDevelopment.php'=>'<?php // development-v3-isolated','public/index.php'=>'<?php echo 1;','public/.htaccess'=>"Options -Indexes\n",'database/scenes/p01.json'=>$narrValidJson];
+    $oldMan=[];
+    foreach($baseFiles as $rel=>$bytes){
+        $dest=$g2Tmp.'/current/'.$rel;
+        if(!is_dir(dirname($dest)))mkdir(dirname($dest),0700,true);
+        file_put_contents($dest,$bytes);
+        $oldMan[$rel]=hash('sha256',$bytes);
+    }
+    file_put_contents($g2Tmp.'/public/index.php',$baseFiles['public/index.php']);
+    file_put_contents($g2Tmp.'/public/.htaccess',$baseFiles['public/.htaccess']);
+    file_put_contents($g2Tmp.'/current/release.json',json_encode(['project'=>'rumo10','files'=>$oldMan],JSON_UNESCAPED_SLASHES));
+
+    $mkTar=static function(string $tarPath,array $files)use($g2Tmp):string{
+        $man=['project'=>'rumo10','files'=>[]];
+        $stageSrc=$g2Tmp.'/src-'.bin2hex(random_bytes(4));
+        mkdir($stageSrc,0700,true);
+        $phar=new PharData($tarPath.'.tar');
+        foreach($files as $rel=>$bytes){
+            $p=$stageSrc.'/'.$rel;
+            if(!is_dir(dirname($p)))mkdir(dirname($p),0700,true);
+            file_put_contents($p,$bytes);
+            $man['files'][$rel]=hash('sha256',$bytes);
+            $phar->addFile($p,$rel);
+        }
+        $rj=$stageSrc.'/release.json';
+        file_put_contents($rj,json_encode($man,JSON_UNESCAPED_SLASHES));
+        $phar->addFile($rj,'release.json');
+        $phar->compress(Phar::GZ);
+        rename($tarPath.'.tar.gz',$tarPath);
+        unlink($tarPath.'.tar');
+        return hash_file('sha256',$tarPath);
+    };
+
+    $g2ValidScene=$narrValidScene;$g2ValidScene['text']='Antes de iniciar o aquecimento, o auxiliar confirma sua função tática.';
+    $g2ValidJson=json_encode([$g2ValidScene],JSON_THROW_ON_ERROR);
+    $okTar=$g2Tmp.'/ok.tar.gz';
+    $okSha=$mkTar($okTar,array_replace($baseFiles,['database/scenes/p01.json'=>$g2ValidJson]));
+    $badTar=$g2Tmp.'/bad.tar.gz';
+    $badSha=$mkTar($badTar,array_replace($baseFiles,['database/scenes/p01.json'=>'{bad-json']));
+
+    $g2CfgBase=[
+        'project'=>'rumo10','repository'=>$repo,'branch'=>'main','workflow_id'=>7,'required_jobs'=>['compatibility'],'php'=>PHP_BINARY,'php_args'=>[],
+        'private'=>$g2Tmp.'/private','control'=>$g2Tmp.'/control',
+        'current'=>$g2Tmp.'/current','public'=>$g2Tmp.'/public',
+        'account_mutex'=>$g2Tmp.'/mutex',
+        'data_contracts'=>['rumo10-development-v3'],'baseline_data_contracts'=>['rumo10-development-v3'],
+        'pinned_controls'=>[$g2Tmp.'/public/index.php'=>hash('sha256',$baseFiles['public/index.php']),$g2Tmp.'/public/.htaccess'=>hash('sha256',$baseFiles['public/.htaccess'])],
+        'public_inventory'=>[],'apply_enabled'=>true,'homologation'=>['backup'=>true,'maintenance'=>true,'recovery'=>true,'legacy_publishers_fenced'=>true],
+    ];
+    $g2Policy=['schema'=>'rumo-update-policy-v1','protected_contract_paths'=>[],'approved_incremental_migrations'=>[],'authorized_releases'=>[$sha=>['authorized_build_commits'=>[$sha],'mandatory_files'=>['app/bootstrap.php'=>hash('sha256',$baseFiles['app/bootstrap.php'])],'requires_migration'=>[]]]];
+
+    // Route without update_policy MUST reject (both at verify and at prepareApply)
+    $noPolicyPub=new class($g2CfgBase) extends Publisher { public function inspectPrep(string $s):array{return $this->prepareApply($s);} };
+    $okEnv=['schema'=>'rumo-pull-v1','project'=>'rumo10','repository'=>$repo,'commit'=>$sha,'functional_commit'=>$sha,'workflow_id'=>7,'run_id'=>201,'run_number'=>1,'run_attempt'=>1,'package_sha256'=>$okSha,'data_contracts'=>['rumo10-development-v3']];
+    $okRun=['id'=>201,'head_sha'=>$sha,'head_branch'=>'main','event'=>'push','workflow_id'=>7,'run_number'=>1,'run_attempt'=>1,'repository'=>['full_name'=>$repo],'status'=>'completed','conclusion'=>'success'];
+    $okArt=['id'=>301,'name'=>'release-rumo10-'.$sha,'expired'=>false,'digest'=>'sha256:'.$okSha,'workflow_run'=>['id'=>201,'head_sha'=>$sha]];
+    $okJobs=[['name'=>'compatibility','status'=>'completed','conclusion'=>'success','head_sha'=>$sha,'run_id'=>201,'_requested_attempt'=>1,'steps'=>[['conclusion'=>'success']]]];
+    check(rejects(fn()=>$noPolicyPub->stage($okTar,$okRun,$okArt,$okJobs,$okEnv),'Functional commit not recognized'),'Route without update_policy rejects narrative package');
+    unset($noPolicyPub);
+
+    // Route with update_policy (and WITHOUT main_automation) accepts valid P01 and rejects invalid P01
+    $withPolCfg=$g2CfgBase+['update_policy'=>$g2Policy];
+    $polPub=new class($withPolCfg) extends Publisher { public function inspectPrep(string $s):array{return $this->prepareApply($s);} };
+    $stOk=$polPub->stage($okTar,$okRun,$okArt,$okJobs,$okEnv);
+    $prepOk=$polPub->inspectPrep($stOk['stage']);
+    check(($prepOk['assessment']['class']??null)==='A' && ($prepOk['assessment']['narrative_catalogs']??null)===['database/scenes/p01.json'],'Manual route with update_policy accepts valid P01 after validation');
+
+    $badEnv=array_replace($okEnv,['package_sha256'=>$badSha]);
+    $badArt=array_replace($okArt,['id'=>302,'digest'=>'sha256:'.$badSha]);
+    $stBad=$polPub->stage($badTar,$okRun,$badArt,$okJobs,$badEnv);
+    check(rejects(fn()=>$polPub->inspectPrep($stBad['stage']),'Invalid narrative catalog JSON'),'Manual route without main_automation rejects invalid P01');
+}finally{
+    $rm=static function(string $dir)use(&$rm):void{if(!is_dir($dir))return;foreach(scandir($dir)?:[] as $e){if($e==='.'||$e==='..')continue;$p=$dir.'/'.$e;is_dir($p)?$rm($p):@unlink($p);}@rmdir($dir);};
+    $rm($g2Tmp);
+}
+
 echo "$passed checks passed\n";
 
