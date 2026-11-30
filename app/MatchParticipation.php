@@ -156,6 +156,23 @@ final class MatchParticipation {
         }
         $m['evaluated_bench_entries'][] = $minute;
 
+        // C1-P02: preserva entradas previamente comprovadas, evidências formais futuras, conflitos e saídas já registradas
+        if (!empty($m['entered_on_field'])
+            || !empty($m['participated_on_field'])
+            || !empty($m['sub_in_recorded'])
+            || self::isSentOff($m)
+            || self::hasExitMarker($m)
+        ) {
+            return;
+        }
+        $mAtMinute = $m;
+        $mAtMinute['minute'] = $minute;
+        unset($mAtMinute['participation_state']);
+        $entryInfo = self::resolveEntry($mAtMinute);
+        if ($entryInfo['status'] !== 'none' || $entryInfo['pending_future'] > 0) {
+            return;
+        }
+
         $pos = (string)($g['pos'] ?? $g['position'] ?? 'MEI');
         $posLow = strtolower($pos);
         if ($posLow === 'gol' || $posLow === 'goleiro') {
@@ -169,7 +186,11 @@ final class MatchParticipation {
         $energia = (int)($states['energia'] ?? $g['energia'] ?? 80);
         $riscoLesao = (int)($states['risco_lesao'] ?? $g['risco_lesao'] ?? 0);
         $plannedEntry = (int)($m['entry'] ?? 90);
-        $subScale = max(0.35, min(1.0, (float)($g['squad_status']['sub_probability'] ?? 0.80)));
+        $matchStatus = is_array($m['squad_status'] ?? null) ? $m['squad_status'] : [];
+        $subProb = array_key_exists('sub_probability', $matchStatus) && is_numeric($matchStatus['sub_probability'])
+            ? (float)$matchStatus['sub_probability']
+            : 0.80;
+        $subScale = max(0.35, min(1.0, $subProb));
 
         // Reserva inicialmente não utilizado pode ser acionado em placar desfavorável ou empate tardio
         if ($plannedEntry >= 90 && $energia >= 50 && $riscoLesao < 65 && $minute >= 70) {
@@ -233,7 +254,10 @@ final class MatchParticipation {
             default => 0.26,
         };
 
-        $starterProb = (float)($g['squad_status']['starter_probability'] ?? 0.65);
+        $matchStatus = is_array($m['squad_status'] ?? null) ? $m['squad_status'] : [];
+        $starterProb = array_key_exists('starter_probability', $matchStatus) && is_numeric($matchStatus['starter_probability'])
+            ? (float)$matchStatus['starter_probability']
+            : 0.65;
         if ($starterProb >= 0.85) {
             $prob *= 0.65;
         } elseif ($starterProb >= 0.50) {
