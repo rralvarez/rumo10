@@ -282,6 +282,39 @@ try {
         && (int)$c02Load['matches'][$c02Idx]['stats']['minutes'] === 24,
         'R4-P02 PDO: snapshot ambíguo validado, persistido, recarregado em PDO2 e preserva 24 minutos'
     );
+    // 12. R5-P01 + R5-P02 + R5-P03 combinado em PDO: legado ambíguo (ignorado, 24 min) + chave R2 + suspensão -> persistência -> reload -> rematerialização
+    $repo1->query('INSERT INTO rumo10_contas(email, senha_hash) VALUES(?, ?)', [
+        'u1-pdo-r5-' . bin2hex(random_bytes(4)) . '@example.invalid',
+        password_hash(bin2hex(random_bytes(16)), PASSWORD_DEFAULT),
+    ]);
+    $accR5 = (int)$pdo1->lastInsertId();
+    $gR5 = Game::create('PDO R5', 'São Paulo', 'SP', 'meia', 'Santos-SP');
+    $r5Idx = Game::currentIndex($gR5);
+    $gR5['matches'][$r5Idx]['status'] = 'finalizada';
+    $gR5['matches'][$r5Idx]['lineup'] = 'ignorado';
+    $gR5['matches'][$r5Idx]['participation_state'] = MatchParticipation::STATE_FULL_TIME;
+    $gR5['matches'][$r5Idx]['stats']['minutes'] = 24;
+    unset($gR5['matches'][$r5Idx]['entry']);
+    $snapR5 = SquadStatus::read($gR5);
+    // Simula chave R2 antes da suspensão
+    $mR5 = $gR5['matches'][$r5Idx];
+    $snapR5['match_key'] = 's' . $gR5['season'] . ':e:c' . $gR5['competition_id'] . ':p' . ($mR5['phase'] ?? 'liga') . ':g' . ($mR5['group'] ?? '1') . ':t:r' . $mR5['round'] . ':' . $mR5['home'] . '_vs_' . $mR5['away'];
+    $gR5['matches'][$r5Idx]['squad_status'] = $snapR5;
+    $gR5['disciplinary'][$gR5['competition_id']]['pending_suspension'] = 1;
+    SquadStatus::revalidateBeforeMatch($gR5['matches'][$r5Idx], $gR5);
+    $repo1->create($accR5, $gR5);
+
+    $r5Load = $repo2->load($accR5);
+    $r5SnapLoaded = $r5Load['matches'][$r5Idx]['squad_status'] ?? null;
+    $r5Remat = SquadStatus::materializeForMatch($r5Load['matches'][$r5Idx], $r5Load);
+    pdoU1Check(
+        SquadStatus::isValidSnapshot($r5SnapLoaded, SquadStatus::compatibleMatchKeys($r5Load, $r5Load['matches'][$r5Idx]))
+        && ($r5SnapLoaded['decision'] ?? '') === SquadStatus::DECISION_SUSPENDED
+        && ($r5Remat['decision'] ?? '') === SquadStatus::DECISION_SUSPENDED
+        && ($r5Load['matches'][$r5Idx]['lineup'] ?? '') === 'ignorado'
+        && (int)($r5Load['matches'][$r5Idx]['stats']['minutes'] ?? 0) === 24,
+        'R5 PDO combinado: legado ambíguo + lineup ignorado + chave R2 + suspensão mantém suspended válido, lineup bruto e 24 minutos após reload e rematerialização'
+    );
 } finally {
     $rootPdo->exec("DROP DATABASE IF EXISTS `{$targetDb}`");
 }

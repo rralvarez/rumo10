@@ -50,7 +50,7 @@ final class SquadStatus {
 
     /**
      * Lista a chave canônica atual e as chaves legadas equivalentes da mesma partida (U1 -> R1 -> R2 -> R3).
-     * Não aceita chaves de outra competição, temporada, edição explícita distinta, fase, grupo, confronto ou rodada.
+     * Não aceita chaves de outra competição, temporada, fase, rodada ou confronto, nem edição explícita divergente.
      *
      * @return list<string>
      */
@@ -72,15 +72,12 @@ final class SquadStatus {
         if ($legacyEdition === '') {
             $keys[] = 's' . $season . ':e:c' . $cid . ':p' . $phase . ':g' . $group . ':t' . $tie . ':r' . $round . ':' . $home . '_vs_' . $away;
         }
-        // R1: chave sem :g:
-        if ($group === '' || $group === '1') {
-            $r1Tie = (string)($m['tie_id'] ?? ($m['aggregate_id'] ?? ($m['leg'] ?? '')));
-            $keys[] = 's' . $season . ':e' . $legacyEdition . ':c' . $cid . ':p' . $phase . ':t' . $r1Tie . ':r' . $round . ':' . $home . '_vs_' . $away;
-        }
+        // R1: chave com :e{legacyEdition}: e :t{r1Tie}:, sem :g: (e sem $m['tie'])
+        $r1Tie = (string)($m['tie_id'] ?? ($m['aggregate_id'] ?? ($m['leg'] ?? '')));
+        $keys[] = 's' . $season . ':e' . $legacyEdition . ':c' . $cid . ':p' . $phase . ':t' . $r1Tie . ':r' . $round . ':' . $home . '_vs_' . $away;
+
         // U1 inicial: sem :e:g:t:
-        if ($legacyEdition === '' && $tie === '' && ($group === '' || $group === '1')) {
-            $keys[] = 's' . $season . ':c' . $cid . ':p' . $phase . ':r' . $round . ':' . $home . '_vs_' . $away;
-        }
+        $keys[] = 's' . $season . ':c' . $cid . ':p' . $phase . ':r' . $round . ':' . $home . '_vs_' . $away;
 
         return array_values(array_unique($keys));
     }
@@ -345,9 +342,8 @@ final class SquadStatus {
         $lineup = $stored['lineup'] ?? '';
         $reasons = $stored['reasons'];
         $isLegacyAmbiguous = in_array('legacy_ambiguous_participation_preserved', $reasons, true);
-        if ($isLegacyAmbiguous) {
-            return $decision === self::DECISION_NOT_SELECTED
-                && $stored['available'] === false
+        if ($isLegacyAmbiguous && $decision === self::DECISION_NOT_SELECTED && !in_array('post_scene_impediment_revalidated', $reasons, true)) {
+            return $stored['available'] === false
                 && $stored['related'] === false
                 && $stored['starter'] === false
                 && $stored['bench'] === false
@@ -547,6 +543,8 @@ final class SquadStatus {
             || ($isSuspended && ($isBench || $isStarter || $isNotSelected))
             || ($isNotSelected && ($isBench || $isStarter));
         if ($realConflict || (!$isSuspended && !$isNotSelected && !$isBench && !$isStarter)) {
+            $knownLineups = ['titular', 'reserva', 'banco', 'suspenso', 'não relacionado', 'nao_relacionado'];
+            $canonicalLineup = ($lineup !== '' && in_array($lineup, $knownLineups, true)) ? $lineup : 'indefinido';
             $res = self::buildResult(
                 $matchKey,
                 'Legado preservado',
@@ -558,12 +556,13 @@ final class SquadStatus {
                 [
                     'legacy_state' => $partState,
                     'legacy_lineup' => $lineup,
+                    'unknown_legacy_lineup' => ($lineup !== '' && !in_array($lineup, $knownLineups, true)),
                     'ambiguous_initial_lineup' => true,
                     'historical_minutes_preserved' => (int)($m['stats']['minutes'] ?? 0),
                 ]
             );
             $res['available'] = false;
-            $res['lineup'] = $lineup !== '' ? $lineup : 'indefinido';
+            $res['lineup'] = $canonicalLineup;
             return $res;
         }
 

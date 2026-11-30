@@ -84,7 +84,9 @@ final class Scenes {
     }
     public static function prepare(array &$g): void {
         $g['story_seed']??=bin2hex(random_bytes(16));$key=self::key($g);
-        if(($g['stage']??'')==='pre_jogo' && class_exists('SquadStatus'))SquadStatus::materialize($g);
+        if(($g['stage']??'')==='pre_jogo' && class_exists('SquadStatus') && !empty($g['matches'])){
+            try{$preIdx=Game::currentIndex($g);SquadStatus::revalidateBeforeMatch($g['matches'][$preIdx],$g);}catch(LogicException){SquadStatus::materialize($g);}
+        }
         if($g['stage']==='partida' && !MatchParticipation::canActOnField($g['matches'][Game::currentIndex($g)])){unset($g['active_situation']);return;}
         if(($g['active_situation']['key']??'')!=='' && self::matchesActiveKey($g,(string)$g['active_situation']['key'])){
             if(($g['stage']??'')==='pre_jogo' && !self::isActivePreMatchSceneCompatible($g,$g['active_situation'])){

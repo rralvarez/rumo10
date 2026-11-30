@@ -768,6 +768,90 @@ $g2296Rel['stage'] = 'pre_jogo';
 $g2296Rel['matches'][Game::currentIndex($g2296Rel)]['squad_status'] = SquadStatus::evaluate($g2296Rel, null, ['roll_related' => 0.01, 'roll_starter' => 0.99]);
 u1Check(in_array(2296, Scenes::eligible($g2296Rel), true), 'R4-P04: cena 2296 permanece elegível para reserva relacionado');
 
+// =========================================================================
+// 9. R5: Consolidação Final dos Contratos de Estado, Identidade e Elegibilidade
+// =========================================================================
+echo "9. Validando consolidação R5 (R5-P01 a R5-P04 e matriz de transições)...\n";
+
+// R5-P01: Legado ambíguo seguido de suspensão mantém suspended válido e estável após serialização e nova materialização
+$gR5Susp = Game::create('R5_Susp_Ambiguo', 'São Paulo', 'SP', 'meia', 'Santos-SP');
+$r5sIdx = Game::currentIndex($gR5Susp);
+$gR5Susp['matches'][$r5sIdx]['status'] = 'finalizada';
+$gR5Susp['matches'][$r5sIdx]['lineup'] = '';
+$gR5Susp['matches'][$r5sIdx]['participation_state'] = MatchParticipation::STATE_FULL_TIME;
+$gR5Susp['matches'][$r5sIdx]['stats']['minutes'] = 24;
+unset($gR5Susp['matches'][$r5sIdx]['entry']);
+SquadStatus::materialize($gR5Susp);
+$gR5Susp['disciplinary'][$gR5Susp['competition_id']]['pending_suspension'] = 1;
+$revalR5 = SquadStatus::revalidateBeforeMatch($gR5Susp['matches'][$r5sIdx], $gR5Susp);
+u1Check(
+    $revalR5['decision'] === SquadStatus::DECISION_SUSPENDED
+    && in_array('legacy_ambiguous_participation_preserved', $revalR5['reasons'], true)
+    && SquadStatus::isValidSnapshot($revalR5, SquadStatus::compatibleMatchKeys($gR5Susp, $gR5Susp['matches'][$r5sIdx])) === true,
+    'R5-P01: legado ambíguo seguido de suspensão gera snapshot suspended válido preservando rastreabilidade'
+);
+$reloadedR5Susp = json_decode(json_encode($gR5Susp, JSON_THROW_ON_ERROR), true, 512, JSON_THROW_ON_ERROR);
+u1Check(SquadStatus::read($reloadedR5Susp)['decision'] === SquadStatus::DECISION_SUSPENDED, 'R5-P01: leitura após serialização preserva suspended');
+$rematR5 = SquadStatus::materialize($reloadedR5Susp);
+u1Check($rematR5['decision'] === SquadStatus::DECISION_SUSPENDED && (int)$reloadedR5Susp['matches'][$r5sIdx]['stats']['minutes'] === 24, 'R5-P01: nova materialização mantém suspended e 24 minutos');
+
+// R5-P02: Lineup legado desconhecido ('ignorado', etc.) produz snapshot válido, preserva valor bruto e 24 minutos
+foreach (['ignorado', 'desconhecido_v0', 'suplente_antigo'] as $unkLineup) {
+    $gUnk = Game::create('R5_Unknown_' . $unkLineup, 'São Paulo', 'SP', 'meia', 'Santos-SP');
+    $uIdx = Game::currentIndex($gUnk);
+    $gUnk['matches'][$uIdx]['status'] = 'finalizada';
+    $gUnk['matches'][$uIdx]['lineup'] = $unkLineup;
+    $gUnk['matches'][$uIdx]['participation_state'] = MatchParticipation::STATE_FULL_TIME;
+    $gUnk['matches'][$uIdx]['stats']['minutes'] = 24;
+    $recUnk = SquadStatus::read($gUnk);
+    u1Check(
+        $recUnk['decision'] === SquadStatus::DECISION_NOT_SELECTED
+        && $recUnk['lineup'] === 'indefinido'
+        && ($recUnk['signals']['legacy_lineup'] ?? '') === $unkLineup
+        && ($recUnk['signals']['unknown_legacy_lineup'] ?? false) === true
+        && SquadStatus::isValidSnapshot($recUnk, $recUnk['match_key']) === true
+        && $gUnk['matches'][$uIdx]['lineup'] === $unkLineup
+        && (int)$gUnk['matches'][$uIdx]['stats']['minutes'] === 24,
+        "R5-P02: lineup legado desconhecido '{$unkLineup}' validado de forma conservadora sem adulterar histórico"
+    );
+}
+// Validador continua rejeitando lineup desconhecido colocado diretamente no snapshot
+$badUnkSnap = $validSnap;
+$badUnkSnap['lineup'] = 'ignorado';
+u1Check(SquadStatus::isValidSnapshot($badUnkSnap, $mkValid) === false, 'R5-P02 negativo: validador não aceita lineup desconhecido no contrato');
+
+// R5-P03: Compatibilidade U1 inicial e R1 em grupo 2 e mata-mata + rejeição de conflitos verificáveis
+$gGrp2 = Game::create('R5_Grp2', 'São Paulo', 'SP', 'meia', 'Santos-SP');
+$tGrp2 = Competition::tournament($gGrp2['competition_id'], $gGrp2['teams']);
+$othersGrp2 = array_values(array_diff($gGrp2['teams'], [$gGrp2['club']]));
+Competition::leaguePhase($tGrp2, [array_slice($othersGrp2, 0, 3), [$gGrp2['club'], $othersGrp2[3], $othersGrp2[4]]], 'audit_group', false);
+$mGrp2 = array_values(array_filter($tGrp2['matches'], fn($v) => ($v['phase'] ?? null) === 'audit_group' && ($v['group'] ?? null) === '2' && in_array($gGrp2['club'], [$v['home'], $v['away']], true)))[0];
+$snapU1Grp2 = SquadStatus::evaluate($gGrp2, $mGrp2, ['roll_related' => 0.01, 'roll_starter' => 0.01]);
+$snapU1Grp2['match_key'] = 's1:c' . $gGrp2['competition_id'] . ':paudit_group:r' . $mGrp2['round'] . ':' . $mGrp2['home'] . '_vs_' . $mGrp2['away'];
+$snapR1Grp2 = $snapU1Grp2;
+$snapR1Grp2['match_key'] = 's1:e:c' . $gGrp2['competition_id'] . ':paudit_group:t:r' . $mGrp2['round'] . ':' . $mGrp2['home'] . '_vs_' . $mGrp2['away'];
+u1Check(SquadStatus::isValidSnapshot($snapU1Grp2, SquadStatus::compatibleMatchKeys($gGrp2, $mGrp2)) === true, 'R5-P03: chave U1 inicial de grupo 2 reconhecida');
+u1Check(SquadStatus::isValidSnapshot($snapR1Grp2, SquadStatus::compatibleMatchKeys($gGrp2, $mGrp2)) === true, 'R5-P03: chave R1 de grupo 2 reconhecida');
+u1Check(SquadStatus::isValidSnapshot($snapR1Grp2, SquadStatus::compatibleMatchKeys($gGrp2, array_replace($mGrp2, ['round' => 99]))) === false, 'R5-P03 negativo: rodada divergente rejeitada para R1');
+
+// R5-P04: Chamada direta a Scenes::prepare após impedimento seleciona apenas cena compatível no pool
+foreach (['energy' => ['energia', 1], 'risk' => ['risco_lesao', 95], 'susp' => ['susp', 1]] as $p4Kind => [$p4Field, $p4Val]) {
+    $gP4 = Game::create('R5_P04_' . $p4Kind, 'São Paulo', 'SP', 'meia', 'Santos-SP');
+    $gP4['stage'] = 'pre_jogo';
+    $gP4['story_seed'] = 'r4-prepare-0';
+    SquadStatus::materialize($gP4, ['roll_related' => 0.0, 'roll_starter' => 0.0]);
+    $gP4['active_situation'] = ['id' => 4, 'key' => Scenes::key($gP4)];
+    if ($p4Field === 'susp') {
+        $gP4['disciplinary'][$gP4['competition_id']]['pending_suspension'] = 1;
+    } else {
+        $gP4['states'][$p4Field] = $p4Val;
+    }
+    Scenes::prepare($gP4);
+    $subId = (int)($gP4['active_situation']['id'] ?? 0);
+    $curSub = Scenes::current($gP4);
+    u1Check($subId !== 4 && $curSub !== null && (int)$curSub['id'] === $subId && Scenes::isActivePreMatchSceneCompatible($gP4, $gP4['active_situation']), "R5-P04 ({$p4Kind}): chamada direta a Scenes::prepare seleciona substituta compatível ({$subId})");
+}
+
 echo "\n=======================================================\n";
 echo "RESULTADO R10-F04-R2-U1: {$passCount} PASS | {$failCount} FAIL\n";
 echo "=======================================================\n";

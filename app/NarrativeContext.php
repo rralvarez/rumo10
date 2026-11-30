@@ -5,10 +5,11 @@ final class NarrativeContext {
  public const UNSUPPORTED=['weather','rivalry_verified','table_context','competition_type','knockout_round','leg','active_benefit','pressure','squad_morale','set_piece','match_period','aggregate_state','player_balance','verified_event'];
  public static function values(array $g):array {
   $status=class_exists('SquadStatus')?SquadStatus::read($g):null;
-  $available=$status!==null?$status['available']:($g['states']['energia']>=15 && $g['states']['risco_lesao']<=85);
-  $out=['position'=>$g['position'],'bench'=>$status!==null?(bool)$status['bench']:($g['states']['energia']<40 || $g['states']['confianca_treinador']<35),'injury_risk'=>$g['states']['risco_lesao'],'disciplinary_risk'=>$g['states']['risco_cartao']];
-  $out['bench']=$out['bench'] && $available;$out['starter']=$status!==null?(bool)$status['starter']:(!$out['bench'] && $available);
-  $out['related']=$status!==null?(bool)$status['related']:$available;
+  $impediment=($g['stage']==='pre_jogo' && class_exists('SquadStatus'))?SquadStatus::checkAbsoluteImpediment($g):['blocked'=>false];
+  $available=!$impediment['blocked'] && ($status!==null?$status['available']:($g['states']['energia']>=15 && $g['states']['risco_lesao']<=85));
+  $out=['position'=>$g['position'],'bench'=>($available && ($status!==null?(bool)$status['bench']:($g['states']['energia']<40 || $g['states']['confianca_treinador']<35))),'injury_risk'=>$g['states']['risco_lesao'],'disciplinary_risk'=>$g['states']['risco_cartao']];
+  $out['bench']=$out['bench'] && $available;$out['starter']=$available && ($status!==null?(bool)$status['starter']:(!$out['bench']));
+  $out['related']=$available && ($status!==null?(bool)$status['related']:true);
   $out['bench_confirmed']=$out['bench'];
   if(in_array($g['stage'],['partida','fim_semana'],true)){
    $m=$g['matches'][Game::currentIndex($g)];$home=$m['home']===$g['club'];$diff=($home?$m['hg']-$m['ag']:$m['ag']-$m['hg']);
