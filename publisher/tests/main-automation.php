@@ -202,5 +202,90 @@ try {
     foreach(['installed.json','journal.json','drain-session.json','gate/writers.lock','gate/identity.json'] as $f)unlink($root.'/'.$f);
     rmdir($root.'/gate');rmdir($root);
 }
+
+// G1-P07: Controlled narrative catalog policy & security matrix
+require_once dirname(__DIR__).'/lib/NarrativePackageValidator.php';
+use Rumo\Publisher\NarrativePackageValidator;
+
+$narrBase=['files'=>[
+    'app/bootstrap.php'=>'b1','app/view.php'=>'v1','database/scenes/p01.json'=>'p1-old',
+    'database/scenes/t01.json'=>'t1-old','public/index.php'=>'idx1','public/.htaccess'=>'ht1',
+]];
+$narrValidScene=[
+    'id'=>2010,'stage'=>'pre_jogo','module'=>'P01','family'=>'P01.teste_r7','tags'=>['concentracao'],
+    'gating'=>['related'=>true],'weight'=>10,'rarity'=>'common','cooldown'=>2,
+    'text'=>'Antes de entrar no vestiário, o auxiliar pede confirmação da sua função tática no jogo.',
+    'source_type'=>'ficcao_editorial','schema_version'=>1,'enabled'=>true,
+    'options'=>[
+        ['code'=>'tatico','action'=>'social','text'=>'Confirmar função tática','effects'=>['visao_jogo'=>1,'foco'=>3],'failure_effects'=>['foco'=>-2],'severe_failure_effects'=>['foco'=>-5],'success_text'=>'Você confirma com segurança.','failure_text'=>'Você hesita na resposta.','semantic_intent'=>'confirmar','match_event'=>false],
+        ['code'=>'apoio','action'=>'social','text'=>'Pedir apoio ao colega','effects'=>['entrosamento'=>2],'failure_effects'=>['entrosamento'=>-1],'severe_failure_effects'=>['entrosamento'=>-3],'success_text'=>'O colega reforça o plano.','failure_text'=>'O colega não entende o sinal.','semantic_intent'=>'apoiar','match_event'=>false],
+        ['code'=>'liderar','action'=>'social','text'=>'Alinhar o setor inteiro','effects'=>['lideranca'=>2],'failure_effects'=>['confianca'=>-1],'severe_failure_effects'=>['confianca'=>-4],'success_text'=>'O setor responde unido.','failure_text'=>'O grupo diverge na saída.','semantic_intent'=>'liderar','match_event'=>false],
+        ['code'=>'recuperar','action'=>'social','text'=>'Manter foco silencioso','effects'=>['foco'=>2],'failure_effects'=>['foco'=>-1],'severe_failure_effects'=>['confianca'=>-2],'success_text'=>'Você mantém a calma.','failure_text'=>'Você se distrai antes do apito.','semantic_intent'=>'focar','match_event'=>false],
+    ],
+];
+$narrValidJson=json_encode([$narrValidScene],JSON_THROW_ON_ERROR);
+
+// Positive 1 & 2: P01 authorized + Class A functional change (including SquadStatus.php)
+$narrAssess=UpdatePolicy::assess($narrBase,['files'=>array_replace($narrBase['files'],[
+    'database/scenes/p01.json'=>'p1-new','app/SquadStatus.php'=>'sq1','app/view.php'=>'v2',
+])],$policy,$jobs);
+check($narrAssess['class']==='A' && $narrAssess['narrative_catalogs']===['database/scenes/p01.json'],'Authorized P01 + SquadStatus classified as Class A');
+MainAutomation::change($cfg,$v,$narrAssess);
+check(true,'Class A functional change with authorized P01 accepted by MainAutomation');
+
+// Positive 3: Valid JSON + U1 related gating validated by NarrativePackageValidator without executing candidate PHP
+$narrTmp=sys_get_temp_dir().'/r10-narr-'.bin2hex(random_bytes(8));
+mkdir($narrTmp.'/database/scenes',0700,true);
+try{
+    file_put_contents($narrTmp.'/database/scenes/p01.json',$narrValidJson);
+    $t01Scene=$narrValidScene;$t01Scene['id']=3010;$t01Scene['stage']='treino';$t01Scene['module']='T01';$t01Scene['family']='T01.treino';$t01Scene['gating']=[];
+    file_put_contents($narrTmp.'/database/scenes/t01.json',json_encode([$t01Scene],JSON_THROW_ON_ERROR));
+    $manifestFiles=['database/scenes/p01.json'=>'h1','database/scenes/t01.json'=>'h2'];
+    NarrativePackageValidator::validateStagedPayload($narrTmp,['database/scenes/p01.json'],$manifestFiles);
+    check(true,'NarrativePackageValidator accepts valid P01 with U1 related gating and distinct IDs');
+
+    // Negative: missing from manifest
+    check(rejects(fn()=>NarrativePackageValidator::validateStagedPayload($narrTmp,['database/scenes/p01.json'],['database/scenes/t01.json'=>'h2']),'missing from package manifest'),'Rejects catalog absent from manifest');
+    // Negative: duplicate ID across catalogs
+    $dupScene=$t01Scene;$dupScene['id']=2010;
+    file_put_contents($narrTmp.'/database/scenes/t01.json',json_encode([$dupScene],JSON_THROW_ON_ERROR));
+    check(rejects(fn()=>NarrativePackageValidator::validateStagedPayload($narrTmp,['database/scenes/p01.json'],$manifestFiles),'Duplicate narrative scene ID'),'Rejects duplicate ID across catalogs');
+    // Negative: invalid JSON
+    check(rejects(fn()=>NarrativePackageValidator::validateJsonBytes('database/scenes/p01.json','{broken'), 'Invalid narrative catalog JSON'),'Rejects malformed JSON');
+    // Negative: incompatible schema_version
+    $badSchema=$narrValidScene;$badSchema['schema_version']=99;
+    check(rejects(fn()=>NarrativePackageValidator::validateJsonBytes('database/scenes/p01.json',json_encode([$badSchema])),'proveniência/schema'),'Rejects incompatible schema_version');
+    // Negative: invalid gating
+    $badGate=$narrValidScene;$badGate['gating']=['unknown_gate'=>true];
+    check(rejects(fn()=>NarrativePackageValidator::validateJsonBytes('database/scenes/p01.json',json_encode([$badGate])),'gating desconhecido'),'Rejects invalid gating');
+    // Negative: invalid effect
+    $badEff=$narrValidScene;$badEff['options'][0]['effects']=['dinheiro'=>10];
+    check(rejects(fn()=>NarrativePackageValidator::validateJsonBytes('database/scenes/p01.json',json_encode([$badEff])),'efeito inválido'),'Rejects invalid effect');
+    // Negative: non-canonical path / traversal
+    check(rejects(fn()=>NarrativePackageValidator::validateJsonBytes('database/scenes/../p01.json',$narrValidJson),'Non-canonical narrative catalog path'),'Rejects traversal path');
+    check(rejects(fn()=>NarrativePackageValidator::validateJsonBytes('database/p01.json',$narrValidJson),'Non-canonical narrative catalog path'),'Rejects non-canonical path');
+}finally{
+    foreach(['database/scenes/p01.json','database/scenes/t01.json'] as $f)if(is_file($narrTmp.'/'.$f))unlink($narrTmp.'/'.$f);
+    @rmdir($narrTmp.'/database/scenes');@rmdir($narrTmp.'/database');@rmdir($narrTmp);
+}
+
+// Negative: unauthorized catalog (t01.json) classified as Class C and blocked by MainAutomation
+$unauthAssess=UpdatePolicy::assess($narrBase,['files'=>array_replace($narrBase['files'],['database/scenes/t01.json'=>'t1-new'])],$policy,$jobs);
+check($unauthAssess['class']==='C','Unauthorized narrative catalog classified as Class C');
+check(rejects(fn()=>MainAutomation::change($cfg,$v,$unauthAssess),'Class C'),'MainAutomation rejects unauthorized narrative catalog');
+// Negative: package attempting to expand its own authorization via publisher/config/update-policy.json is Class C / blocked
+$selfExpand=UpdatePolicy::assess($narrBase,['files'=>array_replace($narrBase['files'],['publisher/config/update-policy.json'=>'evil'])],$policy,$jobs);
+check($selfExpand['class']==='C','Package modifying update-policy.json classified as Class C');
+check(rejects(fn()=>MainAutomation::change($cfg,$v,$selfExpand),'Infrastructure change'),'Package cannot expand its own authorization');
+// Negative: missing CI compatibility proof
+$noCiJobs=[['name'=>'compatibility','status'=>'completed','conclusion'=>'failure']];
+$noCiAssess=UpdatePolicy::assess($narrBase,['files'=>array_replace($narrBase['files'],['database/scenes/p01.json'=>'p1-new'])],$policy,$noCiJobs);
+check(rejects(fn()=>MainAutomation::change($cfg,$v,$noCiAssess),'outside the approved main contract'),'Missing CI proof rejected');
+// Negative: unauthorized migration and deletion remain Class C
+$badMig=UpdatePolicy::assess($narrBase,['files'=>array_replace($narrBase['files'],['database/999-evil.sql'=>'sql'])],$policy,$jobs);
+check($badMig['class']==='C','Unauthorized migration remains Class C');
+$badDel=UpdatePolicy::assess($narrBase,['files'=>array_diff_key($narrBase['files'],['database/scenes/p01.json'=>true])],$policy,$jobs);
+check($badDel['class']==='C','Catalog deletion remains Class C');
+
 echo "$passed checks passed\n";
 

@@ -6,6 +6,8 @@ require_once __DIR__.'/RequestDrain.php';
 final class MainAutomation {
     public const BACKUP_CONTEXT = 'rumo10/manual-backup';
     public const UI001 = ['commit'=>'fb03b614c337845671cf6cbf1eb36abe01308bfd','run_id'=>43929021873,'artifact_id'=>14257772333];
+    /** Explicitly authorized narrative catalogs eligible for controlled automatic release (never expanded by package config). */
+    public const AUTHORIZED_NARRATIVE_CATALOGS = ['database/scenes/p01.json'];
     /** Protected domain files that may be promoted to Class B via authenticated owner merge on main (still requiring full drain + affected-file backup; DB backup is owner-managed before merge). */
     public const OWNER_DELEGABLE_CLASS_B_PATHS = ['app/Retirement.php', 'app/RetiredCareer.php'];
     /** Hard Class C surfaces that can NEVER be delegated via owner merge alone (always require explicit private authorized_transitions). */
@@ -148,6 +150,28 @@ final class MainAutomation {
         }
     }
 
+    /**
+     * Resolves authorized narrative catalogs exclusively from trusted private receiver config
+     * (never from repository/branch files) and enforces canonical scene paths.
+     *
+     * @return list<string>
+     */
+    public static function authorizedNarrativeCatalogs(array $a): array {
+        $configured = $a['authorized_narrative_catalogs'] ?? self::AUTHORIZED_NARRATIVE_CATALOGS;
+        need(is_array($configured), 'Invalid private authorized_narrative_catalogs configuration');
+        $out = [];
+        foreach ($configured as $path) {
+            need(is_string($path) && preg_match('#^database/scenes/[a-z0-9_-]+\.json$#D', $path) === 1,
+                'Non-canonical authorized narrative catalog path: ' . (is_string($path) ? $path : gettype($path)));
+            $out[$path] = true;
+        }
+        return array_keys($out);
+    }
+
+    public static function isAuthorizedNarrativeCatalog(string $path, array $a = []): bool {
+        return in_array($path, self::authorizedNarrativeCatalogs($a), true);
+    }
+
     public static function change(array $a,array $v,array $assessment): void {
         need(($v['envelope']['release_channel']??null)==='main' &&
             ($v['envelope']['functional_commit']??null)===$v['commit'] &&
@@ -163,6 +187,7 @@ final class MainAutomation {
         if($assessment['class']==='A'){
             need($assessment['migrations']===[] && ($assessment['required_migrations']??[])===[], 'Class A cannot contain migrations');
             foreach($assessment['changed'] as $path){
+                if(self::isAuthorizedNarrativeCatalog($path,$a))continue;
                 need(preg_match('#^(?:app/.+\\.php|public/assets/.+\\.(?:css|js|svg|png|webp|woff2|ogg|mp3))$#iD',$path)===1 &&
                     !in_array(strtolower($path),['app/bootstrap.php','app/database.php','app/canonicalidentity.php','app/f01drainer.php','app/f01telemetry.php'],true),
                     'Path outside ordinary automatic release policy');
@@ -172,6 +197,7 @@ final class MainAutomation {
         // Class B: public/index.php is permitted ONLY for an exact, authenticated
         // from/to transition explicitly listing the path in the private policy.
         foreach($assessment['changed'] as $path){
+            if(self::isAuthorizedNarrativeCatalog($path,$a))continue;
             if($path==='public/index.php'){
                 need(($assessment['transition_to']??null)===$v['commit'] &&
                     is_string($assessment['transition_from']??null) &&

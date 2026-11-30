@@ -4,6 +4,7 @@ namespace Rumo\Publisher;
 require_once __DIR__.'/Core.php';
 require_once __DIR__.'/PrivateBackup.php';require_once __DIR__.'/UpdatePolicy.php';
 require_once __DIR__.'/MainAutomation.php';
+require_once __DIR__.'/NarrativePackageValidator.php';
 
 /**
  * Hooks are operator-owned, hash-pinned local CLI programs, NEVER package code.
@@ -419,11 +420,12 @@ class Publisher {
                 need(is_string($pin)&&hash_equals($pin,self::inventoryDigest($files)),'Transition runtime inventory does not match trusted release');
             }
         }
-        $result=UpdatePolicy::assess($old,$v['inventory'],$policy,$v['jobs'],$from,$to);
+        $narrativeCatalogs=MainAutomation::authorizedNarrativeCatalogs($this->c['main_automation']??[]);
+        $result=UpdatePolicy::assess($old,$v['inventory'],$policy,$v['jobs'],$from,$to,[],$narrativeCatalogs);
         if($result['class']==='C' && isset($this->c['main_automation']) && $channel==='main'){
             $delegable=MainAutomation::delegableClassBPaths($this->c['main_automation']);
             if($delegable!==[]){
-                $candidate=UpdatePolicy::assess($old,$v['inventory'],$policy,$v['jobs'],$from,$to,$delegable);
+                $candidate=UpdatePolicy::assess($old,$v['inventory'],$policy,$v['jobs'],$from,$to,$delegable,$narrativeCatalogs);
                 $ownerPaths=$candidate['owner_authorized_protected_paths']??[];
                 if($candidate['class']==='B' && $ownerPaths!==[]){
                     $installedFrom=$from??$this->installedCommit();
@@ -534,6 +536,13 @@ class Publisher {
         if(isset($this->c['main_automation'])){
             need($assessment!==null,'Main automation requires transition policy');
             MainAutomation::change($this->c['main_automation'],$v,$assessment);
+            if(($assessment['narrative_catalogs']??[])!==[]){
+                NarrativePackageValidator::validateStagedPayload(
+                    $stage.'/payload',
+                    $assessment['narrative_catalogs'],
+                    $v['inventory']['files']
+                );
+            }
             // Official policy (24/11/2026 addenda): full MySQL database backup is
             // performed manually by the owner BEFORE authorizing the merge on main.
             // Neither Class A nor Class B executes or requests automatic DB dumps.
