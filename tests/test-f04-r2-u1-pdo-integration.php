@@ -365,6 +365,67 @@ try {
             "R6 PDO ({$badDecR6}): fluxo oficial converge para NOT_SELECTED (obtido: {$r6StateAfter}) e não materializa STARTING/ON_BENCH"
         );
     }
+
+    // 14. R7 (R6-A06-01): Sinais contraditórios/não booleanos de suspensão no legado ambíguo são rejeitados e não produzem SUSPENDED; suspensão legítima permanece estável
+    $r7PdoCases = [
+        'false_true' => [false, true, false, MatchParticipation::STATE_NOT_SELECTED],
+        'true_false' => [true, false, false, MatchParticipation::STATE_NOT_SELECTED],
+        'string_false' => ['false', false, false, MatchParticipation::STATE_NOT_SELECTED],
+        'both_true_legit' => [true, true, true, MatchParticipation::STATE_SUSPENDED],
+    ];
+    foreach ($r7PdoCases as $r7Case => [$r7RevalSig, $r7SuspSig, $r7ApplyDisc, $r7ExpectedState]) {
+        $repo1->query('INSERT INTO rumo10_contas(email, senha_hash) VALUES(?, ?)', [
+            'u1-pdo-r7-' . $r7Case . '-' . bin2hex(random_bytes(4)) . '@example.invalid',
+            password_hash(bin2hex(random_bytes(16)), PASSWORD_DEFAULT),
+        ]);
+        $accR7 = (int)$pdo1->lastInsertId();
+        $gR7 = Game::create('PDO R7 ' . $r7Case, 'São Paulo', 'SP', 'meia', 'Santos-SP');
+        $gR7['story_seed'] = 'r5-clean-cut-0';
+        $gR7['states']['confianca_treinador'] = 50;
+        $gR7['stage'] = 'pre_jogo';
+        unset($gR7['active_situation']);
+        $r7IdxPdo = Game::currentIndex($gR7);
+
+        $histR7 = $gR7;
+        $histR7['stage'] = 'fim_semana';
+        $histR7['matches'][$r7IdxPdo]['status'] = 'finalizada';
+        $histR7['matches'][$r7IdxPdo]['participation_state'] = MatchParticipation::STATE_FULL_TIME;
+        $histR7['matches'][$r7IdxPdo]['stats']['minutes'] = 24;
+        unset($histR7['matches'][$r7IdxPdo]['entry']);
+        SquadStatus::materialize($histR7);
+        $histR7['disciplinary'][$histR7['competition_id']]['pending_suspension'] = 1;
+        $r7Snap = SquadStatus::revalidateBeforeMatch($histR7['matches'][$r7IdxPdo], $histR7);
+        $r7Snap['signals']['revalidated_suspended'] = $r7RevalSig;
+        $r7Snap['signals']['suspended'] = $r7SuspSig;
+        if ($r7ApplyDisc) {
+            $gR7['disciplinary'][$gR7['competition_id']]['pending_suspension'] = 1;
+        }
+        $gR7['matches'][$r7IdxPdo]['squad_status'] = $r7Snap;
+        $repo1->create($accR7, $gR7);
+
+        $r7Loaded1 = $repo2->load($accR7);
+        $r7Stored1 = $r7Loaded1['matches'][$r7IdxPdo]['squad_status'] ?? null;
+        $r7IsValid = SquadStatus::isValidSnapshot($r7Stored1, SquadStatus::compatibleMatchKeys($r7Loaded1, $r7Loaded1['matches'][$r7IdxPdo]));
+        pdoU1Check(
+            $r7IsValid === $r7ApplyDisc,
+            "R7 PDO ({$r7Case}): validação após reload em PDO2 retorna " . ($r7ApplyDisc ? 'true' : 'false')
+        );
+
+        $r7CmdRes = $repo2->command($accR7, 'choice', ['option' => 0], bin2hex(random_bytes(32)), (int)$r7Loaded1['version']);
+        $r7Loaded2 = $repo1->load($accR7);
+        $r7State = $r7Loaded2['matches'][$r7IdxPdo]['participation_state'] ?? '';
+        pdoU1Check(
+            $r7State === $r7ExpectedState && $r7Loaded2 === $r7CmdRes,
+            "R7 PDO ({$r7Case}): participação efetiva após comando e recarga é {$r7ExpectedState} (obtido: {$r7State})"
+        );
+        if ($r7ApplyDisc) {
+            $r7RematPdo = SquadStatus::materializeForMatch($r7Loaded2['matches'][$r7IdxPdo], $r7Loaded2);
+            pdoU1Check(
+                ($r7RematPdo['decision'] ?? '') === SquadStatus::DECISION_SUSPENDED,
+                "R7 PDO ({$r7Case}): nova materialização após recarga preserva suspended"
+            );
+        }
+    }
 } finally {
     $rootPdo->exec("DROP DATABASE IF EXISTS `{$targetDb}`");
 }

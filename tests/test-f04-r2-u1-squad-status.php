@@ -951,6 +951,63 @@ foreach ([SquadStatus::DECISION_STARTER, SquadStatus::DECISION_BENCH] as $badDec
     u1Check(($gCleanCut['matches'][$ccIdx]['participation_state'] ?? '') === MatchParticipation::STATE_NOT_SELECTED, "R6 r5-clean-cut-0 ({$badDec}): MatchParticipation::prepare converge para NOT_SELECTED");
 }
 
+// =========================================================================
+// 11. R7: Coerência Estrita de Sinais de Suspensão (R6-A06-01)
+// =========================================================================
+echo "11. Validando matriz de coerência disciplinar R7 (R6-A06-01)...\n";
+
+// Base legítima produzida pelo motor (revalidateBeforeMatch sobre legado ambíguo com pending_suspension=1)
+$gR7Base = Game::create('R7_Susp_Base', 'São Paulo', 'SP', 'meia', 'Santos-SP');
+$r7Idx = Game::currentIndex($gR7Base);
+$gR7Base['matches'][$r7Idx]['status'] = 'finalizada';
+$gR7Base['matches'][$r7Idx]['lineup'] = '';
+$gR7Base['matches'][$r7Idx]['participation_state'] = MatchParticipation::STATE_FULL_TIME;
+$gR7Base['matches'][$r7Idx]['stats']['minutes'] = 24;
+unset($gR7Base['matches'][$r7Idx]['entry']);
+SquadStatus::materialize($gR7Base);
+$gR7Base['disciplinary'][$gR7Base['competition_id']]['pending_suspension'] = 1;
+$r7ValidSusp = SquadStatus::revalidateBeforeMatch($gR7Base['matches'][$r7Idx], $gR7Base);
+$r7Keys = SquadStatus::compatibleMatchKeys($gR7Base, $gR7Base['matches'][$r7Idx]);
+u1Check(SquadStatus::isValidSnapshot($r7ValidSusp, $r7Keys) === true, 'R7 Base: snapshot suspenso legítimo produzido pelo motor é aceito');
+
+$r7Absent = '__ABSENT__';
+$r7Matrix = [
+    ['true_true', true, true, true],
+    ['false_true', false, true, false],
+    ['true_false', true, false, false],
+    ['false_false', false, false, false],
+    ['string_true', 'false', true, false],
+    ['true_string', true, 'true', false],
+    ['int_true', 1, true, false],
+    ['true_int', true, 1, false],
+    ['null_true', null, true, false],
+    ['true_null', true, null, false],
+    ['absent_absent', $r7Absent, $r7Absent, false],
+    // Formatos históricos/unilaterais com apenas um campo ausente
+    ['true_absent', true, $r7Absent, true],
+    ['absent_true', $r7Absent, true, true],
+    ['false_absent', false, $r7Absent, false],
+    ['absent_false', $r7Absent, false, false],
+];
+
+foreach ($r7Matrix as [$caseLabel, $revalVal, $suspVal, $expectedValid]) {
+    $cand = $r7ValidSusp;
+    if ($revalVal === $r7Absent) {
+        unset($cand['signals']['revalidated_suspended']);
+    } else {
+        $cand['signals']['revalidated_suspended'] = $revalVal;
+    }
+    if ($suspVal === $r7Absent) {
+        unset($cand['signals']['suspended']);
+    } else {
+        $cand['signals']['suspended'] = $suspVal;
+    }
+    u1Check(
+        SquadStatus::isValidSnapshot($cand, $r7Keys) === $expectedValid,
+        "R7 Matriz ({$caseLabel}): esperado " . ($expectedValid ? 'ACEITO' : 'REJEITADO')
+    );
+}
+
 echo "\n=======================================================\n";
 echo "RESULTADO R10-F04-R2-U1: {$passCount} PASS | {$failCount} FAIL\n";
 echo "=======================================================\n";

@@ -372,7 +372,7 @@ final class SquadStatus {
 
             if ($decision === self::DECISION_SUSPENDED) {
                 $hasDiscCause = in_array('suspended_competition', $reasons, true);
-                $hasSuspSignal = !empty($signals['revalidated_suspended']) || !empty($signals['suspended']);
+                $hasSuspSignal = self::hasCoherentLegacySuspensionSignal($signals);
                 return $hasRevalMarker
                     && $hasOverrideMeta
                     && $hasDiscCause
@@ -417,6 +417,26 @@ final class SquadStatus {
                 && $lineup === 'não relacionado',
             default => false,
         };
+    }
+
+    /**
+     * Valida estritamente a coerência booleana dos sinais de suspensão em legado ambíguo.
+     */
+    private static function hasCoherentLegacySuspensionSignal(array $signals): bool {
+        $hasReval = array_key_exists('revalidated_suspended', $signals);
+        $hasSusp = array_key_exists('suspended', $signals);
+        if (!$hasReval && !$hasSusp) {
+            return false;
+        }
+        $revalVal = $signals['revalidated_suspended'] ?? null;
+        $suspVal = $signals['suspended'] ?? null;
+        if (($hasReval && !is_bool($revalVal)) || ($hasSusp && !is_bool($suspVal))) {
+            return false;
+        }
+        if ($hasReval && $hasSusp) {
+            return $revalVal === true && $suspVal === true;
+        }
+        return $hasReval ? ($revalVal === true) : ($suspVal === true);
     }
 
     /**
