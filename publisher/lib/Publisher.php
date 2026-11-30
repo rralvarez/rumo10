@@ -4,6 +4,7 @@ namespace Rumo\Publisher;
 require_once __DIR__.'/Core.php';
 require_once __DIR__.'/PrivateBackup.php';require_once __DIR__.'/UpdatePolicy.php';
 require_once __DIR__.'/MainAutomation.php';
+require_once __DIR__.'/NarrativePackageValidator.php';
 
 /**
  * Hooks are operator-owned, hash-pinned local CLI programs, NEVER package code.
@@ -419,11 +420,12 @@ class Publisher {
                 need(is_string($pin)&&hash_equals($pin,self::inventoryDigest($files)),'Transition runtime inventory does not match trusted release');
             }
         }
-        $result=UpdatePolicy::assess($old,$v['inventory'],$policy,$v['jobs'],$from,$to);
+        $narrativeCatalogs=MainAutomation::authorizedNarrativeCatalogs($this->c['main_automation']??[],$this->c['project']);
+        $result=UpdatePolicy::assess($old,$v['inventory'],$policy,$v['jobs'],$from,$to,[],$narrativeCatalogs);
         if($result['class']==='C' && isset($this->c['main_automation']) && $channel==='main'){
             $delegable=MainAutomation::delegableClassBPaths($this->c['main_automation']);
             if($delegable!==[]){
-                $candidate=UpdatePolicy::assess($old,$v['inventory'],$policy,$v['jobs'],$from,$to,$delegable);
+                $candidate=UpdatePolicy::assess($old,$v['inventory'],$policy,$v['jobs'],$from,$to,$delegable,$narrativeCatalogs);
                 $ownerPaths=$candidate['owner_authorized_protected_paths']??[];
                 if($candidate['class']==='B' && $ownerPaths!==[]){
                     $installedFrom=$from??$this->installedCommit();
@@ -530,6 +532,11 @@ class Publisher {
             $from=$this->transitionOrigin($old,$v);
             $assessment=$this->transitionPolicy($old,$v,$from);
             need($assessment['class']!=='C','Class C requires separately proven exclusive window');
+        }else{
+            foreach($ops as $op){
+                need(!str_starts_with($op['relative'],'database/scenes/'),
+                    'Narrative catalog changes require update_policy authorization and validation');
+            }
         }
         if(isset($this->c['main_automation'])){
             need($assessment!==null,'Main automation requires transition policy');
@@ -538,6 +545,13 @@ class Publisher {
             // performed manually by the owner BEFORE authorizing the merge on main.
             // Neither Class A nor Class B executes or requests automatic DB dumps.
             if($assessment['migrations']===[])$assessment['validation_only']=true;
+        }
+        if(($assessment['narrative_catalogs']??[])!==[]){
+            NarrativePackageValidator::validateStagedPayload(
+                $stage.'/payload',
+                $assessment['narrative_catalogs'],
+                $v['inventory']['files']
+            );
         }
         $classA=isset($this->c['main_automation']) && ($assessment['class']??null)==='A';
         $ownerManagedDbBackup=isset($this->c['main_automation']) && in_array($assessment['class']??null,['A','B'],true);
@@ -812,6 +826,13 @@ class Publisher {
             $this->verifyPayload($j['stage'],$v);
             $policy=$this->transitionPolicy($j['old_manifest'],$v,$j['source_functional_commit']??null);
             need($policy['class']!=='C','Forward recovery requires approved compatible policy');
+            if(($policy['narrative_catalogs']??[])!==[]){
+                NarrativePackageValidator::validateStagedPayload(
+                    $j['stage'].'/payload',
+                    $policy['narrative_catalogs'],
+                    $v['inventory']['files']
+                );
+            }
             if(isset($this->c['main_automation'])){
                 MainAutomation::change($this->c['main_automation'],$v,$policy);
                 MainAutomation::proof($j['backup_receipt']??[],$v,time(),$policy['class']);
