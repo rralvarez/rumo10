@@ -30,9 +30,11 @@ final class Game {
         if($chance=MatchMomentum::situation($g))return $chance;
         if($scene=Scenes::current($g))return $scene;
         $all=require dirname(__DIR__).'/database/situations.php'; $r=$g['round'];
+        $preStatus=($g['stage']==='pre_jogo' && class_exists('SquadStatus'))?SquadStatus::read($g):null;
+        $preBlocked=($g['stage']==='pre_jogo' && class_exists('SquadStatus'))?SquadStatus::checkAbsoluteImpediment($g)['blocked']:false;
         $id=match($g['stage']) {
             'treino'=>1+(($r-1)%3),
-            'pre_jogo'=>(class_exists('SquadStatus')?(SquadStatus::read($g)['bench']?6:(SquadStatus::read($g)['starter']?($r%2===0?5:4):0)):(($g['states']['energia']<40 || $g['states']['confianca_treinador']<35 || $r%4===0)?6:($r%2===0?5:4))),
+            'pre_jogo'=>($preBlocked || ($preStatus!==null && !$preStatus['related']))?0:(($preStatus!==null?$preStatus['bench']:($g['states']['energia']<40 || $g['states']['confianca_treinador']<35))?6:($r%2===0?5:4)),
             // O universo piloto não presume patrocínio nem rival; S10/S11 permanecem no catálogo.
             'fim_semana'=>12,
             default=>0
@@ -136,10 +138,13 @@ final class Game {
                 $g['version']++; return $g;
             }
             if($g['stage']==='pre_jogo') {
-                if(class_exists('SquadStatus')) SquadStatus::materialize($g);
+                if(class_exists('SquadStatus')) {
+                    $preIdx = self::currentIndex($g);
+                    SquadStatus::revalidateBeforeMatch($g['matches'][$preIdx], $g);
+                }
                 if(!empty($g['active_situation']) && !Scenes::isActivePreMatchSceneCompatible($g, $g['active_situation'])) {
                     $oldSitId = (int)($g['active_situation']['id'] ?? 0);
-                    $g['invalidated_active_situation'] = ['id'=>$oldSitId,'key'=>$g['active_situation']['key']??'','reason'=>'absolute_impediment'];
+                    $g['invalidated_active_situation'] = ['id'=>$oldSitId,'key'=>$g['active_situation']['key']??'','reason'=>'absolute_impediment_or_cut'];
                     unset($g['active_situation']);
                     Scenes::prepare($g);
                     $g['feedback'] = ['text'=>'Sua condição física ou disciplinar mudou antes da partida; a preparação pré-jogo foi atualizada.','effects'=>[],'invalidated_situation'=>$oldSitId,'rules'=>Rules::VERSION];

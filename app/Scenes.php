@@ -55,13 +55,30 @@ final class Scenes {
     }
     public static function isActivePreMatchSceneCompatible(array $g,array $active): bool {
         if(($g['stage']??'')!=='pre_jogo')return true;
+        $impediment=class_exists('SquadStatus')?SquadStatus::checkAbsoluteImpediment($g):['blocked'=>false];
         $status=class_exists('SquadStatus')?SquadStatus::read($g):null;
-        if($status===null || !empty($status['available']))return true;
+        $effectivelyAvailable=!$impediment['blocked'] && ($status===null || !empty($status['available']));
+        $effectivelyRelated=$effectivelyAvailable && ($status===null || !empty($status['related']));
         $id=(int)($active['id']??0);
-        if(in_array($id,[4,5,6,1200,1201,1050,1057,1059,1061,1062,1063,1068,1069,1073,1079,1081,1085,1089,1095,1096,1097],true))return false;
+        if(!$effectivelyRelated && in_array($id,[4,5,6,1200,1201,1050,1057,1059,1061,1062,1063,1068,1069,1073,1079,1081,1085,1089,1095,1096,1097],true))return false;
         if($id>=2000){
-            $s=$active['snapshot']??(self::catalog()[$id]??null);
-            if($s && !NarrativeContext::allows($s,$g))return false;
+            $catalogScene=self::catalog()[$id]??null;
+            $s=$active['snapshot']??$catalogScene;
+            if($s){
+                // Aplica o gating vigente do catálogo mesmo quando o snapshot antigo possui gating vazio
+                if($catalogScene && !empty($catalogScene['gating'])){
+                    $s['gating']=array_replace($s['gating']??[],$catalogScene['gating']);
+                }
+                $ctx=NarrativeContext::values($g);
+                $ctx['available']=$effectivelyAvailable;
+                $ctx['related']=$effectivelyRelated;
+                if(!$effectivelyRelated){
+                    $ctx['starter']=false;
+                    $ctx['bench']=false;
+                    $ctx['bench_confirmed']=false;
+                }
+                if(!NarrativeContext::allows($s,$g,$ctx))return false;
+            }
         }
         return true;
     }

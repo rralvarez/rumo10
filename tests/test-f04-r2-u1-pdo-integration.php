@@ -235,6 +235,53 @@ try {
     $res2 = $repo1->command($acc, 'choice', ['option' => 0], $cmdKey2, $verBeforeFail);
     $loaded2 = $repo2->load($acc);
     pdoU1Check($loaded2['stage'] === 'partida' && ($loaded2['matches'][$idx]['lineup'] ?? '') === $storedStatus['lineup'], 'Transição pre_jogo -> partida persiste lineup coerente com squad_status em segunda conexão');
+
+    // 10. R4-P01 (C01): Snapshot materializado starter + cena 4 + energia=1 via Repository::command e recarga PDO2
+    $repo1->query('INSERT INTO rumo10_contas(email, senha_hash) VALUES(?, ?)', [
+        'u1-pdo-c01-' . bin2hex(random_bytes(4)) . '@example.invalid',
+        password_hash(bin2hex(random_bytes(16)), PASSWORD_DEFAULT),
+    ]);
+    $accC01 = (int)$pdo1->lastInsertId();
+    $gC01 = Game::create('PDO C01', 'São Paulo', 'SP', 'meia', 'Santos-SP');
+    $gC01['stage'] = 'pre_jogo';
+    $c01Idx = Game::currentIndex($gC01);
+    SquadStatus::materialize($gC01, ['roll_related' => 0.0, 'roll_starter' => 0.0]);
+    $gC01['active_situation'] = ['id' => 4, 'key' => Scenes::key($gC01)];
+    $gC01['states']['energia'] = 1;
+    $repo1->create($accC01, $gC01);
+    $c01Key = bin2hex(random_bytes(32));
+    $c01Res = $repo1->command($accC01, 'choice', ['option' => 1], $c01Key, 0);
+    $c01Load = $repo2->load($accC01);
+    pdoU1Check(
+        $c01Load['stage'] === 'pre_jogo'
+        && ($c01Res['feedback']['effects'] ?? null) === []
+        && (int)($c01Res['feedback']['invalidated_situation'] ?? 0) === 4
+        && (int)($c01Load['active_situation']['id'] ?? 0) !== 4,
+        'R4-P01 PDO: cena 4 incompatível após impedimento invalidada em Repository::command sem efeitos e recarregada em PDO2'
+    );
+
+    // 11. R4-P02 (C02): Reconciliação de partida antiga com 24 minutos preservados via Repository
+    $repo1->query('INSERT INTO rumo10_contas(email, senha_hash) VALUES(?, ?)', [
+        'u1-pdo-c02-' . bin2hex(random_bytes(4)) . '@example.invalid',
+        password_hash(bin2hex(random_bytes(16)), PASSWORD_DEFAULT),
+    ]);
+    $accC02 = (int)$pdo1->lastInsertId();
+    $gC02 = Game::create('PDO C02', 'São Paulo', 'SP', 'meia', 'Santos-SP');
+    $c02Idx = Game::currentIndex($gC02);
+    $gC02['matches'][$c02Idx]['status'] = 'finalizada';
+    $gC02['matches'][$c02Idx]['lineup'] = '';
+    $gC02['matches'][$c02Idx]['participation_state'] = MatchParticipation::STATE_FULL_TIME;
+    $gC02['matches'][$c02Idx]['stats']['minutes'] = 24;
+    unset($gC02['matches'][$c02Idx]['entry']);
+    $gC02['matches'][$c02Idx]['squad_status'] = SquadStatus::read($gC02);
+    $repo1->create($accC02, $gC02);
+    $c02Load = $repo2->load($accC02);
+    $c02Snap = $c02Load['matches'][$c02Idx]['squad_status'] ?? null;
+    pdoU1Check(
+        SquadStatus::isValidSnapshot($c02Snap, SquadStatus::compatibleMatchKeys($c02Load, $c02Load['matches'][$c02Idx]))
+        && (int)$c02Load['matches'][$c02Idx]['stats']['minutes'] === 24,
+        'R4-P02 PDO: snapshot ambíguo validado, persistido, recarregado em PDO2 e preserva 24 minutos'
+    );
 } finally {
     $rootPdo->exec("DROP DATABASE IF EXISTS `{$targetDb}`");
 }

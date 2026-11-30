@@ -1135,7 +1135,7 @@ final class MatchParticipation {
      * Evidência explícita de entrada efetiva em campo produzida por transição legítima
      * ou por ação já autorizada (nunca por estatística isolada ou janela planejada).
      */
-    private static function hasEntryEvidence(array $m): bool {
+    public static function hasEntryEvidence(array $m): bool {
         return !empty($m['entered_on_field'])
             || !empty($m['sub_in_recorded'])
             || !empty($m['participated_on_field'])

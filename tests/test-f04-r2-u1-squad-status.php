@@ -629,6 +629,145 @@ $kEd1 = SquadStatus::matchKey(['season' => 1, 'edition' => 2026, 'competition_id
 $kEd2 = SquadStatus::matchKey(['season' => 1, 'edition' => 2027, 'competition_id' => 'sp-a1'], ['round' => 1, 'home' => 'A', 'away' => 'B']);
 u1Check($kEd1 !== $kEd2, 'A07: matchKey diferencia edições canônicas (g.edition)');
 
+// =========================================================================
+// 8. R4: Consolidação do Ciclo de Vida e Invariantes INV-01..INV-10
+// =========================================================================
+echo "8. Validando consolidação R4 (C01, C02, A05, A07, 2296 e INV-01..INV-10)...\n";
+
+// R4-P01 (C01 / INV-04, INV-07, INV-08): Materializado (titular ou reserva) + cena 4/6 + impedimento superveniente
+foreach (['starter' => 4, 'bench' => 6] as $roleKey => $legSceneId) {
+    foreach (['energy', 'risk', 'suspension'] as $impKind) {
+        $gc1 = Game::create("C01_{$roleKey}_{$impKind}", 'São Paulo', 'SP', 'meia', 'Santos-SP');
+        $gc1['stage'] = 'pre_jogo';
+        $c1Idx = Game::currentIndex($gc1);
+        SquadStatus::materialize($gc1, ['roll_related' => 0.0, 'roll_starter' => ($roleKey === 'starter' ? 0.0 : 0.99)]);
+        $gc1['active_situation'] = ['id' => $legSceneId, 'key' => Scenes::key($gc1)];
+        if ($impKind === 'energy') {
+            $gc1['states']['energia'] = 1;
+        } elseif ($impKind === 'risk') {
+            $gc1['states']['risco_lesao'] = 95;
+        } else {
+            $gc1['disciplinary'][$gc1['competition_id']]['pending_suspension'] = 1;
+        }
+        $focoBeforeC1 = $gc1['states']['foco'] ?? 50;
+        $sitShown = Game::situation($gc1);
+        u1Check((int)($sitShown['id'] ?? 0) !== $legSceneId, "R4-P01 ({$roleKey}/{$impKind}): Game::situation bloqueia cena {$legSceneId}");
+        $afterInv = Game::command($gc1, 'choice', ['option' => 1], false, fn($a, $b) => $a);
+        u1Check(
+            $afterInv['stage'] === 'pre_jogo'
+            && ($afterInv['states']['foco'] ?? 50) === $focoBeforeC1
+            && ($afterInv['feedback']['effects'] ?? null) === []
+            && (int)($afterInv['feedback']['invalidated_situation'] ?? 0) === $legSceneId,
+            "R4-P01 ({$roleKey}/{$impKind}): submissão contra cena {$legSceneId} invalida sem efeitos nem reinterpretação"
+        );
+        // Segunda escolha na cena substituta compatível avança normalmente
+        $afterCont = Game::command($afterInv, 'choice', ['option' => 0], false, fn($a, $b) => $a);
+        u1Check($afterCont['stage'] === 'partida' && in_array($afterCont['matches'][$c1Idx]['participation_state'], [MatchParticipation::STATE_NOT_SELECTED, MatchParticipation::STATE_SUSPENDED], true), "R4-P01 ({$roleKey}/{$impKind}): continuidade jogável após invalidação");
+    }
+}
+
+// R4-P01 (INV-05, INV-06): Corte esportivo (available=true, related=false) bloqueia cena 4/6 e snapshot antigo 2291 com gating=[]
+$gCut2291 = Game::create('C01_cut_2291', 'São Paulo', 'SP', 'meia', 'Santos-SP');
+$gCut2291['stage'] = 'pre_jogo';
+$cutIdx = Game::currentIndex($gCut2291);
+$gCut2291['matches'][$cutIdx]['squad_status'] = SquadStatus::evaluate($gCut2291, null, ['roll_related' => 0.99, 'roll_starter' => 0.99]);
+$old2291 = Scenes::catalog()[2291];
+$old2291['gating'] = [];
+$gCut2291['active_situation'] = ['id' => 2291, 'key' => Scenes::key($gCut2291), 'snapshot' => $old2291];
+u1Check((int)(Game::situation($gCut2291)['id'] ?? 0) !== 2291, 'R4-P01 (INV-06): snapshot legado 2291 com gating=[] bloqueado para corte esportivo');
+$resCut2291 = Game::command($gCut2291, 'choice', ['option' => 0], false, fn($a, $b) => $a);
+u1Check($resCut2291['stage'] === 'pre_jogo' && (int)($resCut2291['feedback']['invalidated_situation'] ?? 0) === 2291, 'R4-P01 (INV-05/06): comando em snapshot legado 2291 incompatível invalidado sem efeitos');
+
+// R4-P02 (C02 / A05 / INV-01, INV-09): Round-trip de reconciliação + preservação de 24 minutos + entrada fracionária/negativa/nula
+$entryEdgeCases = [
+    'absent' => ['unset' => true, 'expected' => SquadStatus::DECISION_NOT_SELECTED],
+    'null' => ['entry' => null, 'expected' => SquadStatus::DECISION_NOT_SELECTED],
+    'negative' => ['entry' => -0.3, 'expected' => SquadStatus::DECISION_NOT_SELECTED],
+    'fractional' => ['entry' => 0.9, 'expected' => SquadStatus::DECISION_NOT_SELECTED],
+    'out_of_range' => ['entry' => 95, 'expected' => SquadStatus::DECISION_NOT_SELECTED],
+    'zero_isolated' => ['entry' => 0, 'expected' => SquadStatus::DECISION_NOT_SELECTED],
+    'sixty_uncorroborated' => ['entry' => 60, 'expected' => SquadStatus::DECISION_NOT_SELECTED],
+];
+foreach ($entryEdgeCases as $caseName => $spec) {
+    $ge = Game::create("C02_{$caseName}", 'São Paulo', 'SP', 'meia', 'Santos-SP');
+    $eIdx = Game::currentIndex($ge);
+    $ge['matches'][$eIdx]['status'] = 'finalizada';
+    $ge['matches'][$eIdx]['lineup'] = '';
+    $ge['matches'][$eIdx]['participation_state'] = MatchParticipation::STATE_FULL_TIME;
+    $ge['matches'][$eIdx]['stats']['minutes'] = 24;
+    if (!empty($spec['unset'])) {
+        unset($ge['matches'][$eIdx]['entry']);
+    } else {
+        $ge['matches'][$eIdx]['entry'] = $spec['entry'];
+    }
+    $recE = SquadStatus::read($ge);
+    u1Check($recE['decision'] === $spec['expected'] && $recE['available'] === false && SquadStatus::isValidSnapshot($recE, $recE['match_key']) === true, "R4-P02 ({$caseName}): snapshot produzido é válido em isValidSnapshot");
+    SquadStatus::materialize($ge);
+    $reloadedE = json_decode(json_encode($ge, JSON_THROW_ON_ERROR), true, 512, JSON_THROW_ON_ERROR);
+    $recE2 = SquadStatus::read($reloadedE);
+    u1Check($recE2 === $reloadedE['matches'][$eIdx]['squad_status'] && (int)$reloadedE['matches'][$eIdx]['stats']['minutes'] === 24, "R4-P02 ({$caseName}): round-trip preserva contrato válido e exatamente 24 minutos");
+}
+
+// R4-P03 (A07 / INV-02, INV-03): 30 snapshots R2 válidos preservados sem recálculo nem novo sorteio
+$r2ChangedDecisions = 0;
+$r2Rejected = 0;
+for ($k = 0; $k < 30; $k++) {
+    $gR2 = Game::create("R2Compat_{$k}", 'São Paulo', 'SP', 'meia', 'Santos-SP');
+    $gR2['story_seed'] = 'edition-' . $k;
+    $gR2['stage'] = 'pre_jogo';
+    $r2Idx = Game::currentIndex($gR2);
+    $mR2 = $gR2['matches'][$r2Idx];
+    $r2Snap = SquadStatus::evaluate($gR2, $mR2);
+    $origDecision = $r2Snap['decision'];
+    // Constrói chave exatamente no formato R2 (sem $g['edition'])
+    $r2Key = 's' . $gR2['season'] . ':e:c' . $gR2['competition_id'] . ':p' . ($mR2['phase'] ?? 'liga') . ':g' . ($mR2['group'] ?? '1') . ':t:r' . $mR2['round'] . ':' . $mR2['home'] . '_vs_' . $mR2['away'];
+    $r2Snap['match_key'] = $r2Key;
+    $gR2['matches'][$r2Idx]['squad_status'] = $r2Snap;
+
+    $readR3 = SquadStatus::read($gR2);
+    if (!SquadStatus::isValidSnapshot($readR3, SquadStatus::compatibleMatchKeys($gR2, $mR2))) {
+        $r2Rejected++;
+    }
+    $matR3 = SquadStatus::materialize($gR2);
+    if (($matR3['decision'] ?? '') !== $origDecision) {
+        $r2ChangedDecisions++;
+    }
+}
+u1Check($r2Rejected === 0 && $r2ChangedDecisions === 0, 'R4-P03 (A07): 30/30 snapshots R2 preservados com 0 rejeições e 0 decisões alteradas');
+
+// R4-P03: Testes negativos de identidade (8 dimensões distintas + conteúdo corrompido)
+$gNegBase = Game::create('NegId', 'São Paulo', 'SP', 'meia', 'Santos-SP');
+$nIdx = Game::currentIndex($gNegBase);
+$mNegBase = $gNegBase['matches'][$nIdx];
+$snapNeg = SquadStatus::evaluate($gNegBase, $mNegBase, ['roll_related' => 0, 'roll_starter' => 0]);
+$negVariants = [
+    'outra_competicao' => [array_replace($gNegBase, ['competition_id' => 'br-a']), $mNegBase],
+    'outra_temporada' => [array_replace($gNegBase, ['season' => 2]), $mNegBase],
+    'outra_edicao' => [array_replace($gNegBase, ['edition' => 2027]), $mNegBase],
+    'outra_fase' => [$gNegBase, array_replace($mNegBase, ['phase' => 'semi'])],
+    'outro_grupo' => [$gNegBase, array_replace($mNegBase, ['group' => '2'])],
+    'outro_confronto' => [$gNegBase, array_replace($mNegBase, ['tie' => 3])],
+    'outra_rodada' => [$gNegBase, array_replace($mNegBase, ['round' => 9])],
+    'outro_adversario' => [$gNegBase, array_replace($mNegBase, ['away' => 'OutroAdversario-SP'])],
+];
+foreach ($negVariants as $vName => [$vg, $vm]) {
+    u1Check(SquadStatus::isValidSnapshot($snapNeg, SquadStatus::compatibleMatchKeys($vg, $vm)) === false, "R4-P03 negativo: rejeita {$vName}");
+}
+$corruptWithOldKey = $snapNeg;
+$corruptWithOldKey['match_key'] = 's1:e:csp-a1:pliga:g1:t:r1:' . $mNegBase['home'] . '_vs_' . $mNegBase['away'];
+$corruptWithOldKey['starter'] = false;
+u1Check(SquadStatus::isValidSnapshot($corruptWithOldKey, SquadStatus::compatibleMatchKeys($gNegBase, $mNegBase)) === false, 'R4-P03 negativo: snapshot corrompido com chave antiga continua rejeitado');
+
+// R4-P04 (2296): Cena 2296 bloqueada para corte/suspensão/indisponibilidade e elegível para relacionados
+$g2296Cut = makeCareer('Flamengo-RJ', 'meia', 80, 310);
+$g2296Cut['stage'] = 'pre_jogo';
+$g2296Cut['matches'][Game::currentIndex($g2296Cut)]['squad_status'] = SquadStatus::evaluate($g2296Cut, null, ['roll_related' => 0.99, 'roll_starter' => 0.99]);
+u1Check(!in_array(2296, Scenes::eligible($g2296Cut), true), 'R4-P04: cena 2296 bloqueada para corte esportivo');
+$g2296Rel = makeCareer('Flamengo-RJ', 'meia', 80, 311);
+$g2296Rel['stage'] = 'pre_jogo';
+$g2296Rel['matches'][Game::currentIndex($g2296Rel)]['squad_status'] = SquadStatus::evaluate($g2296Rel, null, ['roll_related' => 0.01, 'roll_starter' => 0.99]);
+u1Check(in_array(2296, Scenes::eligible($g2296Rel), true), 'R4-P04: cena 2296 permanece elegível para reserva relacionado');
+
 echo "\n=======================================================\n";
 echo "RESULTADO R10-F04-R2-U1: {$passCount} PASS | {$failCount} FAIL\n";
 echo "=======================================================\n";

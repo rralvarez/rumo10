@@ -49,6 +49,43 @@ final class SquadStatus {
     }
 
     /**
+     * Lista a chave canônica atual e as chaves legadas equivalentes da mesma partida (U1 -> R1 -> R2 -> R3).
+     * Não aceita chaves de outra competição, temporada, edição explícita distinta, fase, grupo, confronto ou rodada.
+     *
+     * @return list<string>
+     */
+    public static function compatibleMatchKeys(array $g, array $m): array {
+        $canonical = self::matchKey($g, $m);
+        $keys = [$canonical];
+
+        $season = (int)($g['season'] ?? 1);
+        $cid = (string)($m['competition'] ?? ($g['competition_id'] ?? 'legacy'));
+        $phase = (string)($m['phase'] ?? ($m['stage'] ?? ($g['competition_phase'] ?? 'regular')));
+        $group = (string)($m['group'] ?? '');
+        $tie = (string)($m['tie_id'] ?? ($m['tie'] ?? ($m['aggregate_id'] ?? ($m['leg'] ?? ''))));
+        $round = (int)($m['round'] ?? ($g['round'] ?? 1));
+        $home = (string)($m['home'] ?? '');
+        $away = (string)($m['away'] ?? '');
+        $legacyEdition = (string)($m['edition'] ?? ($g['competition_edition'] ?? ''));
+
+        // R2: chave com :g:t: mas sem $g['edition']
+        if ($legacyEdition === '') {
+            $keys[] = 's' . $season . ':e:c' . $cid . ':p' . $phase . ':g' . $group . ':t' . $tie . ':r' . $round . ':' . $home . '_vs_' . $away;
+        }
+        // R1: chave sem :g:
+        if ($group === '' || $group === '1') {
+            $r1Tie = (string)($m['tie_id'] ?? ($m['aggregate_id'] ?? ($m['leg'] ?? '')));
+            $keys[] = 's' . $season . ':e' . $legacyEdition . ':c' . $cid . ':p' . $phase . ':t' . $r1Tie . ':r' . $round . ':' . $home . '_vs_' . $away;
+        }
+        // U1 inicial: sem :e:g:t:
+        if ($legacyEdition === '' && $tie === '' && ($group === '' || $group === '1')) {
+            $keys[] = 's' . $season . ':c' . $cid . ':p' . $phase . ':r' . $round . ':' . $home . '_vs_' . $away;
+        }
+
+        return array_values(array_unique($keys));
+    }
+
+    /**
      * Verifica impedimentos absolutos vigentes (suspensão ou indisponibilidade física).
      *
      * @return array{blocked:bool,decision:string,reasons:list<string>,suspended:bool,energia:float,risco_lesao:float}
@@ -255,15 +292,19 @@ final class SquadStatus {
 
     /**
      * Valida se um snapshot armazenado atende integralmente ao contrato vigente.
+     *
+     * @param string|list<string> $expectedMatchKeyOrList
      */
-    public static function isValidSnapshot(mixed $stored, string $expectedMatchKey): bool {
+    public static function isValidSnapshot(mixed $stored, string|array $expectedMatchKeyOrList): bool {
         if (!is_array($stored)) {
             return false;
         }
         if (!is_int($stored['contract_version'] ?? null) || $stored['contract_version'] !== self::CONTRACT_VERSION) {
             return false;
         }
-        if (($stored['match_key'] ?? '') !== $expectedMatchKey) {
+        $allowedKeys = is_array($expectedMatchKeyOrList) ? $expectedMatchKeyOrList : [$expectedMatchKeyOrList];
+        $storedKey = $stored['match_key'] ?? '';
+        if (!is_string($storedKey) || $storedKey === '' || !in_array($storedKey, $allowedKeys, true)) {
             return false;
         }
         if (!is_string($stored['hierarchy'] ?? null) || $stored['hierarchy'] === '') {
@@ -354,8 +395,9 @@ final class SquadStatus {
         $match = $m ?? self::currentMatch($g);
         if ($match !== null) {
             $matchKey = self::matchKey($g, $match);
+            $allowedKeys = self::compatibleMatchKeys($g, $match);
             $stored = $match['squad_status'] ?? null;
-            if (self::isValidSnapshot($stored, $matchKey)) {
+            if (self::isValidSnapshot($stored, $allowedKeys)) {
                 return $stored;
             }
             $legacy = self::reconcileExistingMatch($g, $match, $matchKey);
@@ -394,8 +436,14 @@ final class SquadStatus {
      */
     public static function materializeForMatch(array &$m, array &$g, array $options = []): array {
         $matchKey = self::matchKey($g, $m);
+        $allowedKeys = self::compatibleMatchKeys($g, $m);
         $stored = $m['squad_status'] ?? null;
-        if (self::isValidSnapshot($stored, $matchKey)) {
+        if (self::isValidSnapshot($stored, $allowedKeys)) {
+            if ($stored['match_key'] !== $matchKey) {
+                $stored['upgraded_from_key'] = $stored['match_key'];
+                $stored['match_key'] = $matchKey;
+                $m['squad_status'] = $stored;
+            }
             return $stored;
         }
 
@@ -480,17 +528,21 @@ final class SquadStatus {
         $isSuspended = ($partState === 'SUSPENDED' || $lineup === 'suspenso');
         $isNotSelected = ($partState === 'NOT_SELECTED' || in_array($lineup, ['não relacionado', 'nao_relacionado'], true));
         $isBenchLineup = in_array($lineup, ['reserva', 'banco'], true);
-        $hasExplicitEntry = array_key_exists('entry', $m) && is_numeric($m['entry']);
-        $entryVal = $hasExplicitEntry ? (int)$m['entry'] : null;
-        $hasSubMarker = !empty($m['sub_in_recorded']) || ($entryVal !== null && $entryVal > 0 && $entryVal < 90);
-        $inPlayOrTerminal = in_array($partState, ['ON_FIELD', 'FULL_TIME', 'SUBSTITUTED_OUT', 'SENT_OFF'], true);
+        $rawEntry = $m['entry'] ?? null;
+        $hasValidIntEntry = is_int($rawEntry) || (is_string($rawEntry) && ctype_digit($rawEntry));
+        $entryVal = $hasValidIntEntry ? (int)$rawEntry : null;
+        if ($entryVal !== null && ($entryVal < 0 || $entryVal >= 90)) {
+            $entryVal = null;
+        }
+        $hasExplicitSubIn = !empty($m['sub_in_recorded'])
+            || (class_exists('MatchParticipation') && MatchParticipation::hasEntryEvidence($m) && $entryVal !== null && $entryVal > 0);
+        $hasAnySubMarker = !empty($m['sub_in_recorded']) || ($entryVal !== null && $entryVal > 0);
 
-        $isBench = ($partState === 'ON_BENCH' || $isBenchLineup || ($lineup === '' && $hasSubMarker));
-        $isStarter = ($lineup === 'titular' && !$hasSubMarker && $partState !== 'ON_BENCH')
-            || ($partState === 'STARTING' && !$isBenchLineup && !$hasSubMarker)
-            || ($lineup === '' && $inPlayOrTerminal && $entryVal === 0 && !$hasSubMarker);
+        $isBench = ($partState === 'ON_BENCH' || $isBenchLineup || ($lineup === '' && $hasExplicitSubIn));
+        $isStarter = ($lineup === 'titular' && !$hasAnySubMarker && $partState !== 'ON_BENCH')
+            || ($partState === 'STARTING' && !$isBenchLineup && !$hasAnySubMarker);
 
-        $realConflict = ($lineup === 'titular' && ($partState === 'ON_BENCH' || $hasSubMarker))
+        $realConflict = ($lineup === 'titular' && ($partState === 'ON_BENCH' || $hasAnySubMarker))
             || ($isBenchLineup && $partState === 'STARTING')
             || ($isSuspended && ($isBench || $isStarter || $isNotSelected))
             || ($isNotSelected && ($isBench || $isStarter));
@@ -503,8 +555,14 @@ final class SquadStatus {
                 0.0,
                 self::DECISION_NOT_SELECTED,
                 ['legacy_ambiguous_participation_preserved'],
-                ['legacy_state' => $partState, 'legacy_lineup' => $lineup]
+                [
+                    'legacy_state' => $partState,
+                    'legacy_lineup' => $lineup,
+                    'ambiguous_initial_lineup' => true,
+                    'historical_minutes_preserved' => (int)($m['stats']['minutes'] ?? 0),
+                ]
             );
+            $res['available'] = false;
             $res['lineup'] = $lineup !== '' ? $lineup : 'indefinido';
             return $res;
         }
