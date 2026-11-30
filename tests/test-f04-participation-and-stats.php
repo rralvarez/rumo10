@@ -1082,6 +1082,7 @@ $gE2EStarter['matches'][$idxES] = array_merge($gE2EStarter['matches'][$idxES], [
     'entry' => 0,
     'exit' => 90,
     'evaluated_penalties' => ['0-15', '15-35', '35-45', '45-60', '60-70', '70-80', '80-90'],
+    'evaluated_subs' => [60, 70, 80],
 ]);
 for ($stepES = 0; $stepES < 25 && $gE2EStarter['stage'] === 'partida'; $stepES++) {
     $mCurES = $gE2EStarter['matches'][$idxES];

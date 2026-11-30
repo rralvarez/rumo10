@@ -54,11 +54,10 @@ final class MatchParticipation {
         if ($bench) {
             $m['lineup'] = 'reserva';
             $m['participation_state'] = self::STATE_ON_BENCH;
-            // Taxa de entrada do banco alinhada com OpportunityForecast (~80%)
-            $enters = (random_int(1, 100) <= 80);
-            if ($enters) {
-                // Entrada no 2º tempo (60' ou 70')
-                $m['entry'] = (random_int(1, 100) <= 70) ? 60 : 70;
+            $plan = self::planBenchParticipation($g, $status);
+            if ($plan['enters']) {
+                // Entrada orgânica no 2º tempo (60', 70' ou 80')
+                $m['entry'] = $plan['entry'];
                 $m['exit'] = 90;
             } else {
                 // Permanece no banco o jogo todo (unused sub)
@@ -71,6 +70,227 @@ final class MatchParticipation {
             $m['entry'] = 0;
             $m['exit'] = 90;
         }
+    }
+
+    /**
+     * Planeja entrada e minuto-alvo de reserva conforme SquadStatus, condição física e posição.
+     *
+     * @return array{enters:bool,entry:int}
+     */
+    private static function planBenchParticipation(array $g, ?array $status): array {
+        $subProb = ($status !== null && isset($status['sub_probability']))
+            ? (float)$status['sub_probability']
+            : 0.80;
+        $states = is_array($g['states'] ?? null) ? $g['states'] : [];
+        $energia = (int)($states['energia'] ?? $g['energia'] ?? 80);
+        $riscoLesao = (int)($states['risco_lesao'] ?? $g['risco_lesao'] ?? 0);
+        $pos = (string)($g['pos'] ?? $g['position'] ?? 'MEI');
+
+        if ($energia < 35) {
+            $subProb -= 0.22;
+        } elseif ($energia < 55) {
+            $subProb -= 0.10;
+        } elseif ($energia >= 85) {
+            $subProb += 0.04;
+        }
+
+        if ($riscoLesao >= 75) {
+            $subProb -= 0.25;
+        } elseif ($riscoLesao >= 55) {
+            $subProb -= 0.10;
+        }
+
+        if ($pos === 'GOL' || strtolower($pos) === 'goleiro') {
+            $subProb -= 0.45;
+            $subProb = max(0.05, min(0.35, $subProb));
+        } else {
+            if (in_array(strtolower($pos), ['ata', 'pon', 'mei', 'atacante', 'ponta', 'meia', 'meia-atacante'], true)) {
+                $subProb += 0.03;
+            }
+            $subProb = max(0.15, min(0.92, $subProb));
+        }
+
+        $enters = (random_int(1, 1000) <= (int)round($subProb * 1000));
+        if (!$enters) {
+            return ['enters' => false, 'entry' => 90];
+        }
+
+        // Distribuição calibrada para média ~23' (60'=30', 70'=20', 80'=10')
+        if ($energia < 55 || $riscoLesao >= 55) {
+            $w60 = 20;
+            $w70 = 45;
+        } elseif ($subProb >= 0.82 && $energia >= 80 && $riscoLesao < 30) {
+            $w60 = 52;
+            $w70 = 36;
+        } else {
+            $w60 = 45;
+            $w70 = 40;
+        }
+
+        $roll = random_int(1, 100);
+        if ($roll <= $w60) {
+            $entry = 60;
+        } elseif ($roll <= ($w60 + $w70)) {
+            $entry = 70;
+        } else {
+            $entry = 80;
+        }
+
+        return ['enters' => true, 'entry' => $entry];
+    }
+
+    /**
+     * Ajusta entrada do banco durante a partida conforme placar, momento e condição física (idempotente).
+     */
+    public static function evaluateBenchEntry(array &$m, array $g, int $minute): void {
+        if (($m['status'] ?? '') === 'finalizada'
+            || ($m['participation_state'] ?? null) !== self::STATE_ON_BENCH
+            || !in_array($minute, [60, 70, 80], true)
+        ) {
+            return;
+        }
+
+        $m['evaluated_bench_entries'] = $m['evaluated_bench_entries'] ?? [];
+        if (in_array($minute, $m['evaluated_bench_entries'], true)) {
+            return;
+        }
+        $m['evaluated_bench_entries'][] = $minute;
+
+        $pos = (string)($g['pos'] ?? $g['position'] ?? 'MEI');
+        $posLow = strtolower($pos);
+        if ($posLow === 'gol' || $posLow === 'goleiro') {
+            return;
+        }
+
+        $ownKey = (($m['home'] ?? '') === ($g['club'] ?? '')) ? 'hg' : 'ag';
+        $oppKey = ($ownKey === 'hg') ? 'ag' : 'hg';
+        $diff = (int)($m[$ownKey] ?? 0) - (int)($m[$oppKey] ?? 0);
+        $states = is_array($g['states'] ?? null) ? $g['states'] : [];
+        $energia = (int)($states['energia'] ?? $g['energia'] ?? 80);
+        $riscoLesao = (int)($states['risco_lesao'] ?? $g['risco_lesao'] ?? 0);
+        $plannedEntry = (int)($m['entry'] ?? 90);
+        $subScale = max(0.35, min(1.0, (float)($g['squad_status']['sub_probability'] ?? 0.80)));
+
+        // Reserva inicialmente não utilizado pode ser acionado em placar desfavorável ou empate tardio
+        if ($plannedEntry >= 90 && $energia >= 50 && $riscoLesao < 65 && $minute >= 70) {
+            $sparkProb = 0.0;
+            if ($diff < 0) {
+                $sparkProb = (in_array($posLow, ['ata', 'pon', 'mei', 'atacante', 'ponta', 'meia', 'meia-atacante'], true) ? 0.10 : 0.05) * $subScale;
+            } elseif ($diff === 0) {
+                $sparkProb = 0.04 * $subScale;
+            }
+            if ($sparkProb > 0.0 && random_int(1, 1000) <= (int)round($sparkProb * 1000)) {
+                $m['entry'] = $minute;
+                $m['exit'] = 90;
+            }
+            return;
+        }
+
+        // Reserva com entrada planejada agora pode ser poupado se o time vence com folga e há risco físico
+        if ($plannedEntry === $minute && $diff >= 3 && ($riscoLesao >= 65 || $energia < 35)) {
+            if (random_int(1, 100) <= 55) {
+                $m['entry'] = ($minute < 80) ? ($minute + 10) : 90;
+            }
+        }
+    }
+
+    /**
+     * Avalia substituição tática ou por desgaste de titulares entre 60' e 80' (idempotente).
+     */
+    public static function evaluateStarterSubstitution(array &$m, array &$g, int $minute): void {
+        if (($m['status'] ?? '') === 'finalizada'
+            || !empty($m['active_match_penalty'])
+            || !in_array($minute, [60, 70, 80], true)
+            || !self::canActOnField($m)
+            || (int)($m['entry'] ?? 0) !== 0
+        ) {
+            return;
+        }
+
+        $m['evaluated_subs'] = $m['evaluated_subs'] ?? [];
+        if (in_array($minute, $m['evaluated_subs'], true)) {
+            return;
+        }
+        $m['evaluated_subs'][] = $minute;
+
+        $states = is_array($g['states'] ?? null) ? $g['states'] : [];
+        $energia = (int)($states['energia'] ?? $g['energia'] ?? 80);
+        $riscoLesao = (int)($states['risco_lesao'] ?? $g['risco_lesao'] ?? 0);
+        $pos = (string)($g['pos'] ?? $g['position'] ?? 'MEI');
+
+        if ($pos === 'GOL' || strtolower($pos) === 'goleiro') {
+            if ($riscoLesao < 80 || $energia >= 30 || random_int(1, 100) > 4) {
+                return;
+            }
+            $m['log'][] = ['minute' => $minute, 'text' => "{$minute}' | Substituído por desgaste.", 'source' => 'engine'];
+            self::recordExit($m, $g, $minute, 'fatigue');
+            return;
+        }
+
+        $prob = match ($minute) {
+            60 => 0.11,
+            70 => 0.18,
+            default => 0.26,
+        };
+
+        $starterProb = (float)($g['squad_status']['starter_probability'] ?? 0.65);
+        if ($starterProb >= 0.85) {
+            $prob *= 0.65;
+        } elseif ($starterProb >= 0.50) {
+            $prob *= 1.10;
+        } else {
+            $prob *= 1.35;
+        }
+
+        if ($energia < 35) {
+            $prob += 0.28;
+        } elseif ($energia < 50) {
+            $prob += 0.16;
+        } elseif ($energia < 65) {
+            $prob += 0.07;
+        } elseif ($energia >= 85) {
+            $prob -= 0.04;
+        }
+
+        if ($riscoLesao >= 75) {
+            $prob += 0.22;
+        } elseif ($riscoLesao >= 55) {
+            $prob += 0.10;
+        }
+
+        $st = is_array($m['stats'] ?? null) ? $m['stats'] : [];
+        if ((int)($st['yellow_cards'] ?? 0) >= 1) {
+            $prob += 0.12;
+        }
+        if ((int)($st['goals'] ?? 0) >= 1 || (int)($st['assists'] ?? 0) >= 1) {
+            $prob -= 0.07;
+        } elseif ((int)($st['fouls'] ?? 0) >= 2) {
+            $prob += 0.06;
+        }
+
+        $ownKey = (($m['home'] ?? '') === ($g['club'] ?? '')) ? 'hg' : 'ag';
+        $oppKey = ($ownKey === 'hg') ? 'ag' : 'hg';
+        $diff = (int)($m[$ownKey] ?? 0) - (int)($m[$oppKey] ?? 0);
+        if ($diff >= 2) {
+            $prob += 0.12;
+        } elseif ($diff === -1) {
+            $prob -= 0.05;
+        } elseif ($diff <= -2) {
+            $prob += 0.05;
+        }
+
+        $prob = max(0.02, min(0.72, $prob));
+        if (random_int(1, 1000) > (int)round($prob * 1000)) {
+            return;
+        }
+
+        $isFatigue = ($energia < 55 || $riscoLesao >= 60);
+        $reason = $isFatigue ? 'fatigue' : 'tactical';
+        $logText = $isFatigue
+            ? "{$minute}' | Substituído por desgaste."
+            : "{$minute}' | Você é substituído após participar da partida.";
+        $m['log'][] = ['minute' => $minute, 'text' => $logText, 'source' => 'engine'];
+        self::recordExit($m, $g, $minute, $reason);
     }
 
     /**
