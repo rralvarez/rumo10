@@ -3,9 +3,13 @@ declare(strict_types=1);
 
 final class ClubBadge {
     /**
-     * Mapeamento oficial FIFA (3 letras) das 84 associações/países do catálogo ativo
+     * Mapeamento oficial FIFA (3 letras) das associações/países do catálogo ativo
      * (RumoHub + fallback local) e associações britânicas estabelecidas.
      * Uso estritamente visual; nunca altera identificadores internos ou persistidos.
+     *
+     * Referências: FIFA Country Codes (trigramas oficiais FIFA).
+     * Aliases internos do catálogo: EN -> ENG (Inglaterra), SC -> SCO (Escócia), WA -> WAL (País de Gales).
+     * NI corresponde exclusivamente à Nicarágua (NCA), nunca à Irlanda do Norte (NIR).
      */
     public const FIFA_COUNTRY_CODES = [
         'AE' => 'UAE',
@@ -95,6 +99,17 @@ final class ClubBadge {
         'ZM' => 'ZAM',
     ];
 
+    /** Associações britânicas válidas para resolução contextual estrita de GB. */
+    private const UK_ASSOCIATIONS = [
+        'EN' => 'ENG',
+        'ENG' => 'ENG',
+        'SC' => 'SCO',
+        'SCO' => 'SCO',
+        'WA' => 'WAL',
+        'WAL' => 'WAL',
+        'NIR' => 'NIR',
+    ];
+
     /** Unidades federativas do Brasil (evita colisão com siglas internacionais como ES, MA, PA, PE, RO, RS, SC, SE). */
     private const BR_UFS = [
         'AC', 'AL', 'AM', 'AP', 'BA', 'CE', 'DF', 'ES', 'GO', 'MA', 'MG', 'MS', 'MT',
@@ -102,13 +117,49 @@ final class ClubBadge {
     ];
 
     /**
-     * Converte sigla interna de país/associação para convenção futebolística de 3 letras (FIFA).
-     * Idempotente para siglas já formatadas e conservador para códigos desconhecidos.
+     * Resolve alias territorial GB apenas quando há evidência inequívoca de associação futebolística
+     * (ex.: association='EN'/'ENG' ou competição inglesa 'en-*'). Sem contexto suficiente, retorna 'GB'.
      */
-    public static function countryCode(string $code): string {
+    private static function resolveGbContext(?array $context): string {
+        if (!is_array($context)) {
+            return 'GB';
+        }
+        $assoc = strtoupper(trim((string)($context['association'] ?? '')));
+        if ($assoc !== '' && isset(self::UK_ASSOCIATIONS[$assoc])) {
+            return self::UK_ASSOCIATIONS[$assoc];
+        }
+        $comp = strtolower(trim((string)($context['competition'] ?? '')));
+        if ($comp !== '') {
+            if (preg_match('/^en(?:-[a-z0-9]+)?$/', $comp) === 1) {
+                return 'ENG';
+            }
+            if (preg_match('/^sc(?:-[a-z0-9]+)?$/', $comp) === 1) {
+                return 'SCO';
+            }
+            if (preg_match('/^wa(?:-[a-z0-9]+)?$/', $comp) === 1) {
+                return 'WAL';
+            }
+            if (preg_match('/^nir(?:-[a-z0-9]+)?$/', $comp) === 1) {
+                return 'NIR';
+            }
+        }
+        return 'GB';
+    }
+
+    /**
+     * Converte sigla interna de país/associação para convenção futebolística de 3 letras (FIFA).
+     * Idempotente para siglas já formatadas e conservador para códigos desconhecidos ou GB ambíguo.
+     */
+    public static function countryCode(string $code, ?array $context = null): string {
         $upper = strtoupper(trim($code));
         if ($upper === '') {
             return '';
+        }
+        if ($upper === 'GB') {
+            return self::resolveGbContext($context);
+        }
+        if ($upper === 'NIR') {
+            return 'NIR';
         }
         if (isset(self::FIFA_COUNTRY_CODES[$upper])) {
             return self::FIFA_COUNTRY_CODES[$upper];
@@ -121,23 +172,34 @@ final class ClubBadge {
 
     /**
      * Formata nome de exibição do clube padronizando exclusivamente o sufixo nacional (FIFA 3 letras)
-     * com base nos metadados do catálogo, sem alterar chaves internas nem UFs brasileiras.
+     * com precedência absoluta dos metadados canônicos sobre countryHint contraditório.
      */
-    public static function name(string $club, ?string $countryHint = null): string {
+    public static function name(string $club, ?string $countryHint = null, ?array $context = null): string {
         $meta = Competition::clubs()[$club] ?? null;
         $base = (is_array($meta) && !empty($meta['display_name']))
             ? (string)$meta['display_name']
             : $club;
 
         $country = null;
-        if ($countryHint !== null && trim($countryHint) !== '') {
-            $country = strtoupper(trim($countryHint));
-        } elseif (is_array($meta)) {
+        $effectiveContext = $context;
+        if (is_array($meta)) {
+            // Metadado canônico sempre prevalece sobre countryHint contraditório
             $country = strtoupper((string)($meta['country'] ?? 'BR'));
+            if ($country === 'GB' && $effectiveContext === null) {
+                $effectiveContext = [];
+                if (!empty($meta['association'])) {
+                    $effectiveContext['association'] = (string)$meta['association'];
+                }
+                if (!empty($meta['competition'])) {
+                    $effectiveContext['competition'] = (string)$meta['competition'];
+                }
+            }
+        } elseif ($countryHint !== null && trim($countryHint) !== '') {
+            $country = strtoupper(trim($countryHint));
         }
 
         if ($country !== null) {
-            $fifa = self::countryCode($country);
+            $fifa = self::countryCode($country, $effectiveContext);
             if ($fifa === '' || $fifa === $country) {
                 return $base;
             }
@@ -158,10 +220,17 @@ final class ClubBadge {
             return $base;
         }
 
-        // Fallback conservador para clube sem metadado no catálogo (ex.: histórico/sintético):
+        // Fallback conservador para clube ausente do catálogo atual:
         // só converte sufixo -XX quando XX é associação FIFA conhecida e NÃO colide com UF brasileira.
         if (preg_match('/-([A-Z]{2})$/', $base, $m) === 1) {
             $suf = $m[1];
+            if ($suf === 'GB') {
+                $resolved = self::resolveGbContext($effectiveContext);
+                if ($resolved !== 'GB') {
+                    return substr($base, 0, -3) . '-' . $resolved;
+                }
+                return $base;
+            }
             if (isset(self::FIFA_COUNTRY_CODES[$suf]) && !in_array($suf, self::BR_UFS, true)) {
                 return substr($base, 0, -3) . '-' . self::FIFA_COUNTRY_CODES[$suf];
             }

@@ -154,8 +154,80 @@ PlayMode::report($gRap);
 $pmHtml = ob_get_clean();
 paisCheck(str_contains($pmHtml, 'Boca Juniors-ARG') && str_contains($pmHtml, 'Aberdeen-SCO'), 'PlayMode::report exibe siglas FIFA sem alterar chaves internas');
 
+// 7. REV-01 & REV-04: GB contextual/ambíguo, precedência canônica, escaping, formulários e 3 modos
+echo "7. Validando correções focais C1 (REV-01 a REV-04)...\n";
+
+// Precedência absoluta de metadados canônicos sobre countryHint contraditório
+paisCheck(ClubBadge::name('Avaí-SC', 'SC') === 'Avaí-SC', 'REV-01: metadado canônico BR de Avaí-SC prevalece sobre countryHint contraditório SC');
+paisCheck(ClubBadge::name('Aberdeen-SC', 'BR') === 'Aberdeen-SCO', 'REV-01: metadado canônico SC de Aberdeen-SC prevalece sobre countryHint contraditório BR');
+paisCheck(ClubBadge::name('Alavés-ES', 'AR') === 'Alavés-ESP', 'REV-01: metadado canônico ES de Alavés-ES prevalece sobre countryHint contraditório AR');
+
+// GB contextualizado vs ambíguo + associações britânicas + NI=Nicarágua
+paisCheck(ClubBadge::countryCode('EN') === 'ENG', 'REV-01: EN -> ENG');
+paisCheck(ClubBadge::countryCode('GB') === 'GB', 'REV-01: GB sem contexto suficiente permanece GB');
+paisCheck(ClubBadge::countryCode('GB', ['association' => 'EN']) === 'ENG', 'REV-01: GB com association=EN -> ENG');
+paisCheck(ClubBadge::countryCode('GB', ['competition' => 'en-1']) === 'ENG', 'REV-01: GB com competition=en-1 -> ENG');
+paisCheck(ClubBadge::countryCode('GB', ['association' => 'SC']) === 'SCO', 'REV-01: GB com association=SC preserva Escócia (SCO)');
+paisCheck(ClubBadge::countryCode('GB', ['association' => 'WA']) === 'WAL', 'REV-01: GB com association=WA preserva Gales (WAL)');
+paisCheck(ClubBadge::countryCode('GB', ['association' => 'NIR']) === 'NIR', 'REV-01: GB com association=NIR preserva Irlanda do Norte (NIR)');
+paisCheck(ClubBadge::countryCode('NI') === 'NCA', 'REV-01: NI permanece estritamente Nicarágua (NCA), nunca Irlanda do Norte');
+paisCheck(ClubBadge::name('Arsenal-GB', null, ['competition' => 'en-1']) === 'Arsenal-ENG', 'REV-01: clube -GB com contexto inglês inequívoco -> -ENG');
+paisCheck(ClubBadge::name('Unknown UK FC-GB') === 'Unknown UK FC-GB', 'REV-01: clube -GB sem contexto suficiente permanece inalterado');
+
+// Clubes ausentes do catálogo atual
+paisCheck(ClubBadge::name('Antigo FC-AR') === 'Antigo FC-ARG', 'REV-04: clube ausente do catálogo com código FIFA não colidente (-AR) -> -ARG');
+paisCheck(ClubBadge::name('Clube Extinto-SC') === 'Clube Extinto-SC', 'REV-04: clube ausente do catálogo com sufixo colidente com UF BR (-SC) permanece conservador');
+
+// Escaping HTML de caracteres especiais
+$xssClub = 'Club <"A&B\'>-AR';
+ob_start();
+ClubBadge::render($xssClub);
+$xssBadgeHtml = ob_get_clean();
+paisCheck(!str_contains($xssBadgeHtml, '<"A&B\'>'), 'REV-04: ClubBadge::render aplica escaping HTML seguro');
+
+ob_start();
+Wheel::render([['club' => $xssClub, 'peso' => 100, 'tier' => 1]], $xssClub, 'xss-wheel');
+$xssWheelHtml = ob_get_clean();
+paisCheck(!str_contains($xssWheelHtml, '<"A&B\'>') && str_contains($xssWheelHtml, '&lt;&quot;A&amp;B'), 'REV-04: Wheel::render aplica escaping HTML seguro');
+
+// Preservação de value em formulários (<option value="...">)
+ob_start();
+CompetitionView::creationClubs();
+$optHtml = ob_get_clean();
+paisCheck(str_contains($optHtml, 'value="São Caetano-SP"'), 'REV-04: CompetitionView::creationClubs preserva value interno de formulário');
+
+// Renderização internacional nos modos Normal, Rápido e Expresso
+ob_start();
+Presentation::goalHistory($reloaded);
+$normHtml = ob_get_clean();
+paisCheck(str_contains($normHtml, 'Aberdeen-SCO'), 'REV-04: modo Normal (Presentation::goalHistory) exibe sigla FIFA do adversário');
+
+$gExp = Game::legacyCreate('Teste Pais Exp', 'Rio de Janeiro', 'RJ', 'meia');
+$gExp['play_mode'] = 'expresso';
+$gExp['stage'] = 'treino';
+$gExp = PlayMode::simulate($gExp, 'equilibrio');
+$gExp['pace_report']['matches'][0]['home'] = 'Alavés-ES';
+$gExp['pace_report']['matches'][0]['away'] = 'Aberdeen-SC';
+ob_start();
+PlayMode::report($gExp);
+$expHtml = ob_get_clean();
+paisCheck(str_contains($expHtml, 'Alavés-ESP') && str_contains($expHtml, 'Aberdeen-SCO'), 'REV-04: modo Expresso (PlayMode::report) exibe siglas FIFA');
+
+// Continuidade real de carreira (Game::command após recarga JSON preserva chaves internas)
+$gCont = Game::legacyCreate('Teste Pais Cont', 'Rio de Janeiro', 'RJ', 'meia');
+$gCont['club'] = 'Boca Juniors-AR';
+$teamsCont = Rules::TEAMS;
+$teamsCont[0] = 'Boca Juniors-AR';
+$gCont['teams'] = $teamsCont;
+$gCont['matches'] = Schedule::generate($teamsCont);
+$gCont['stage'] = 'treino';
+$gContReloaded = json_decode((string)json_encode($gCont), true);
+$gContAfter = Game::command($gContReloaded, 'choice', ['option' => 0]);
+paisCheck($gContAfter['club'] === 'Boca Juniors-AR' && $gContAfter['version'] === $gContReloaded['version'] + 1, 'REV-04: comando real após recarga preserva chave interna Boca Juniors-AR sem corrupção');
+
 echo "\n=======================================================\n";
 echo "RESULTADO R10-UI-PAIS-001-R1: {$passCount} PASS | {$failCount} FAIL\n";
 echo "=======================================================\n";
 
 exit($failCount > 0 ? 1 : 0);
+
