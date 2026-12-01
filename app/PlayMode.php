@@ -147,7 +147,7 @@ final class PlayMode {
         echo '<article class="panel pace-report"><p class="tag">'.($r['mode']==='expresso'?'TEMPORADA SIMULADA':'APITO FINAL').'</p>';
         $last=$r['matches']?end($r['matches']):null;
         if($r['mode']==='rapido' && $last) {
-            echo '<h2>'.e($last['home'].' '.$last['hg'].' × '.$last['ag'].' '.$last['away']).'</h2>';
+            echo '<h2>'.e(ClubBadge::name($last['home']).' '.$last['hg'].' × '.$last['ag'].' '.ClubBadge::name($last['away'])).'</h2>';
             MatchExperience::render($last);
             $lp = is_array($last['participation'] ?? null) ? $last['participation'] : CareerStats::matchSummary($last);
             $metaParts = [];
@@ -185,7 +185,7 @@ final class PlayMode {
             if (!empty($mp['has_discipline_detail']) && (($mp['yellow_cards'] ?? 0) > 0 || ($mp['red_cards'] ?? 0) > 0)) {
                 $mLine .= ' · CA ' . e($mp['yellow_cards'] ?? 0) . ' / CV ' . e($mp['red_cards'] ?? 0);
             }
-            echo '<p><b>'.e($m['home'].' '.$m['hg'].' × '.$m['ag'].' '.$m['away']).'</b><br><small>'.$mLine.'</small></p>';
+            echo '<p><b>'.e(ClubBadge::name($m['home']).' '.$m['hg'].' × '.$m['ag'].' '.ClubBadge::name($m['away'])).'</b><br><small>'.$mLine.'</small></p>';
             if($r['mode']==='expresso')MatchExperience::render($m);
             foreach($m['log'] as $l)if(str_contains($l['text'],'Gol do seu jogador!') || str_contains($l['text'],'assistência!'))echo '<p class="pace-highlight">'.e($l['minute']).'′ '.e($l['text']).'</p>';
         }
@@ -425,7 +425,7 @@ final class PlayMode {
     public static function decision(array $g): void {
         $express=self::name($g)==='expresso';
         $m=$g['matches'][Game::currentIndex($g)];
-        echo '<article class="panel pace-decision"><p class="tag">'.($express?'EXPRESSO · ESTRATÉGIA DA TEMPORADA':'RÁPIDO · PRÓXIMA PARTIDA').'</p><h2>'.($express?'Qual será seu foco?':e($m['home'].' × '.$m['away'])).'</h2>';
+        echo '<article class="panel pace-decision"><p class="tag">'.($express?'EXPRESSO · ESTRATÉGIA DA TEMPORADA':'RÁPIDO · PRÓXIMA PARTIDA').'</p><h2>'.($express?'Qual será seu foco?':e(ClubBadge::name($m['home']).' × '.ClubBadge::name($m['away']))).'</h2>';
         if($express)echo '<p>Vamos simular '.(Game::summary($g)['games']?'o restante da temporada':'esta temporada').', incluindo todas as suas competições. Ao final, você escolhe seu próximo contrato.</p>';
         else echo '<p>Escolha sua abordagem. Treino, preparação e lances serão resolvidos com esse foco.</p>';
         form('/carreira/simular',$g);

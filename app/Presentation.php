@@ -8,7 +8,7 @@ final class Presentation {
             return implode(' ',$stories).' Você entrou em campo em '.$summary['games'].' jogos, marcou '.$summary['goals'].' gols e deu '.$summary['assists'].' assistências.';
         }
         foreach(Schedule::table($g['matches'],$g['teams']) as $i=>$row) if($row['team']===$g['club']) {
-            $opening=$i===0?'Seu clube terminou na liderança.':$g['club'].' terminou em '.($i+1).'º lugar.';
+            $opening=$i===0?'Seu clube terminou na liderança.':ClubBadge::name($g['club']).' terminou em '.($i+1).'º lugar.';
             return $opening.' Foram '.$row['points'].' pontos. Você entrou em campo em '.$summary['games'].' jogos, marcou '.$summary['goals'].' gols e deu '.$summary['assists'].' assistências.';
         }
         return 'A temporada terminou. É hora de decidir seu próximo passo.';
@@ -547,7 +547,7 @@ final class Presentation {
             foreach($rows as $m) {
                 $opponent=$m['home']===$g['club']?$m['away']:$m['home']; $goals=$m['stats']['goals'];
                 $competition=isset($m['competition'])?Competition::catalog()[$m['competition']]['name'].' · ':'';
-                echo '<li><div><small>'.e($competition).'RODADA '.e($m['round']).' · '.e($m['hg'].' × '.$m['ag']).'</small><span>'.e($opponent).'</span></div><b class="'.($goals?'has-goals':'').'">'.e($goals).' '.($goals===1?'gol':'gols').'</b></li>';
+                echo '<li><div><small>'.e($competition).'RODADA '.e($m['round']).' · '.e($m['hg'].' × '.$m['ag']).'</small><span>'.e(ClubBadge::name($opponent)).'</span></div><b class="'.($goals?'has-goals':'').'">'.e($goals).' '.($goals===1?'gol':'gols').'</b></li>';
             }
             echo '</ol></details>';
         }
