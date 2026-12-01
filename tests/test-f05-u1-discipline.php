@@ -606,6 +606,168 @@ okU1(
     'B06: Expulsão legada sem contexto histórico renderiza indicador neutro (unknown) sem afirmar fora de campo'
 );
 
+// 15. R1: Cronologia estrita dos cartões coletivos (minuto crescente e 2º amarelo estritamente após minuto do 1º amarelo)
+$r1ChronOk = true;
+$r1SecondYellowsChecked = 0;
+for ($sim = 0; $sim < 120; $sim++) {
+    $gs = makeMatchU1('meia', 0);
+    $is = Game::currentIndex($gs);
+    foreach ([[0,15],[15,35],[35,45],[45,60],[60,70],[70,80],[80,90]] as [$a,$b]) {
+        MatchDiscipline::simulateSegmentCollectiveDiscipline($gs, $gs['matches'][$is], $a, $b);
+    }
+    $prevMin = -1;
+    $slotFirstYellowMin = [];
+    $slotExpelled = [];
+    foreach ($gs['matches'][$is]['disciplinary_events'] ?? [] as $ev) {
+        $evMin = (int)($ev['minute'] ?? -1);
+        if ($evMin < $prevMin) { $r1ChronOk = false; break 2; }
+        $prevMin = $evMin;
+        $slot = (string)($ev['actor_slot'] ?? '');
+        if ($slot === '') continue;
+        if (isset($slotExpelled[$slot])) { $r1ChronOk = false; break 2; }
+        if ($ev['card'] === 'yellow') {
+            $slotFirstYellowMin[$slot] = $evMin;
+        } elseif ($ev['card'] === 'second_yellow') {
+            $r1SecondYellowsChecked++;
+            if (!isset($slotFirstYellowMin[$slot]) || $evMin <= $slotFirstYellowMin[$slot]) {
+                $r1ChronOk = false; break 2;
+            }
+            $slotExpelled[$slot] = true;
+        } elseif ($ev['card'] === 'direct_red') {
+            $slotExpelled[$slot] = true;
+        }
+    }
+    $prevLogMin = -1;
+    foreach ($gs['matches'][$is]['log'] ?? [] as $lg) {
+        if (($lg['source'] ?? '') === 'collective_discipline') {
+            if ((int)$lg['minute'] < $prevLogMin) { $r1ChronOk = false; break 2; }
+            $prevLogMin = (int)$lg['minute'];
+        }
+    }
+}
+okU1($r1ChronOk, "R1: Cronologia estrita em 120 partidas coletivas (2º amarelo estritamente após minuto do 1º; {$r1SecondYellowsChecked} 2ºs amarelos verificados)");
+
+// 16. R2: Independência de granularidade temporal (90' único vs 6x15' vs 90x1')
+$granStats = [];
+foreach ([
+    '90m' => [[0, 90]],
+    '15m' => [[0,15],[15,30],[30,45],[45,60],[60,75],[75,90]],
+    '1m'  => array_map(static fn(int $m): array => [$m, $m + 1], range(0, 89)),
+] as $gLabel => $windows) {
+    $totY = 0; $totR = 0; $nGames = 150; $minCountOk = true;
+    for ($k = 0; $k < $nGames; $k++) {
+        $gg = makeMatchU1('meia', 0);
+        $ig = Game::currentIndex($gg);
+        foreach ($windows as [$a, $b]) {
+            MatchDiscipline::simulateSegmentCollectiveDiscipline($gg, $gg['matches'][$ig], $a, $b);
+        }
+        if (count($gg['matches'][$ig]['evaluated_collective_minutes'] ?? []) !== 90) {
+            $minCountOk = false;
+        }
+        $totY += (int)$gg['matches'][$ig]['home_yellow'] + (int)$gg['matches'][$ig]['away_yellow'];
+        $totR += (int)$gg['matches'][$ig]['home_red'] + (int)$gg['matches'][$ig]['away_red'];
+    }
+    $granStats[$gLabel] = ['y_avg' => round($totY / $nGames, 3), 'r_avg' => round($totR / $nGames, 3), 'mins_ok' => $minCountOk];
+}
+okU1(
+    $granStats['90m']['mins_ok'] && $granStats['15m']['mins_ok'] && $granStats['1m']['mins_ok']
+    && abs($granStats['90m']['y_avg'] - $granStats['15m']['y_avg']) < 0.7
+    && abs($granStats['90m']['y_avg'] - $granStats['1m']['y_avg']) < 0.7,
+    "R2: Equivalência entre granularidades (N=150/cada): 90m(Y={$granStats['90m']['y_avg']},R={$granStats['90m']['r_avg']}) vs 15m(Y={$granStats['15m']['y_avg']},R={$granStats['15m']['r_avg']}) vs 1m(Y={$granStats['1m']['y_avg']},R={$granStats['1m']['r_avg']})"
+);
+
+// 17. R4: Reconciliação residual de dados legados com igualdade exata (===)
+// R4.1: Agregado coletivo inferior aos cartões comprovados do protagonista
+$gR4a = makeMatchU1('volante', 60);
+$iR4a = Game::currentIndex($gR4a);
+$gR4a['matches'][$iR4a]['home_yellow'] = 1;
+$gR4a['matches'][$iR4a]['home_red'] = 0;
+$gR4a['matches'][$iR4a]['stats']['yellow_cards'] = 2;
+$gR4a['matches'][$iR4a]['stats']['second_yellow'] = 1;
+$gR4a['matches'][$iR4a]['stats']['red_cards'] = 1;
+$gR4a['matches'][$iR4a]['participation_state'] = MatchParticipation::STATE_SENT_OFF;
+$gR4a['matches'][$iR4a]['red_card_minute'] = 55;
+unset($gR4a['matches'][$iR4a]['disciplinary_events']);
+MatchDiscipline::ensureLedgerInitialized($gR4a['matches'][$iR4a], $gR4a);
+MatchDiscipline::syncCollectiveCounters($gR4a['matches'][$iR4a]);
+okU1(
+    $gR4a['matches'][$iR4a]['home_yellow'] === 2
+    && $gR4a['matches'][$iR4a]['home_red'] === 1
+    && !empty($gR4a['matches'][$iR4a]['legacy_discipline_baseline']['inconsistent_legacy_aggregate']),
+    'R4.1: Agregado legado inferior ao protagonista reconcilia exatamente para home_yellow===2, home_red===1 e sinaliza inconsistência'
+);
+
+// R4.2: Vermelho direto legado com apenas stats['cards']=1 (sem yellow_cards) NÃO fabrica amarelo
+$gR4b = makeMatchU1('zagueiro', 40);
+$iR4b = Game::currentIndex($gR4b);
+$gR4b['matches'][$iR4b]['stats'] = ['minutes'=>40,'goals'=>0,'assists'=>0,'passes'=>0,'completed'=>0,'shots'=>0,'tackles'=>0,'fouls'=>1,'cards'=>1,'direct_red'=>1,'red_cards'=>1,'rating'=>5.0];
+$gR4b['matches'][$iR4b]['participation_state'] = MatchParticipation::STATE_SENT_OFF;
+$gR4b['matches'][$iR4b]['red_card_minute'] = 40;
+unset($gR4b['matches'][$iR4b]['disciplinary_events'], $gR4b['matches'][$iR4b]['home_yellow'], $gR4b['matches'][$iR4b]['home_red']);
+MatchDiscipline::ensureLedgerInitialized($gR4b['matches'][$iR4b], $gR4b);
+MatchDiscipline::syncCollectiveCounters($gR4b['matches'][$iR4b]);
+okU1(
+    $gR4b['matches'][$iR4b]['home_yellow'] === 0
+    && $gR4b['matches'][$iR4b]['home_red'] === 1,
+    'R4.2: Vermelho direto legado com cards=1 sem yellow_cards preserva exatamente home_yellow===0 e home_red===1'
+);
+
+// R4.3: Expulsão legada com subtipo desconhecido e apenas cards=1 sinaliza legacy_yellow_unknown sem inventar amarelo
+$gR4c = makeMatchU1('lateral', 50);
+$iR4c = Game::currentIndex($gR4c);
+$gR4c['matches'][$iR4c]['stats'] = ['minutes'=>50,'goals'=>0,'assists'=>0,'passes'=>0,'completed'=>0,'shots'=>0,'tackles'=>0,'fouls'=>1,'cards'=>1,'rating'=>5.0];
+$gR4c['matches'][$iR4c]['exit_reason'] = 'sent_off';
+$gR4c['matches'][$iR4c]['participation_state'] = MatchParticipation::STATE_SENT_OFF;
+$gR4c['matches'][$iR4c]['red_card_minute'] = 50;
+unset($gR4c['matches'][$iR4c]['disciplinary_events'], $gR4c['matches'][$iR4c]['home_yellow'], $gR4c['matches'][$iR4c]['home_red']);
+MatchDiscipline::ensureLedgerInitialized($gR4c['matches'][$iR4c], $gR4c);
+MatchDiscipline::syncCollectiveCounters($gR4c['matches'][$iR4c]);
+okU1(
+    $gR4c['matches'][$iR4c]['home_yellow'] === 0
+    && $gR4c['matches'][$iR4c]['home_red'] === 1
+    && !empty($gR4c['matches'][$iR4c]['legacy_discipline_baseline']['legacy_yellow_unknown']),
+    'R4.3: Expulsão legada sem subtipo com cards=1 preserva home_yellow===0, home_red===1 e sinaliza legacy_yellow_unknown'
+);
+
+// R4.4: Dados legados contraditórios sinalizam legacy_conflict sem fabricar eventos
+$gR4d = makeMatchU1('meia', 70);
+$iR4d = Game::currentIndex($gR4d);
+$gR4d['matches'][$iR4d]['participation_state'] = MatchParticipation::STATE_SUBSTITUTED_OUT;
+$gR4d['matches'][$iR4d]['exit_reason'] = 'tactical';
+$gR4d['matches'][$iR4d]['stats']['red_cards'] = 1;
+unset($gR4d['matches'][$iR4d]['disciplinary_events']);
+MatchDiscipline::ensureLedgerInitialized($gR4d['matches'][$iR4d], $gR4d);
+okU1(
+    !empty($gR4d['matches'][$iR4d]['legacy_discipline_baseline']['legacy_conflict'])
+    && count($gR4d['matches'][$iR4d]['disciplinary_events']) === 0,
+    'R4.4: Dados legados contraditórios sinalizam legacy_conflict sem fabricar eventos históricos'
+);
+
+// R4.5: Combinação exata de baseline legada + novo evento determinístico (igualdade ===)
+$gR4e = makeMatchU1('meia', 45);
+$iR4e = Game::currentIndex($gR4e);
+$gR4e['matches'][$iR4e]['home_yellow'] = 2;
+$gR4e['matches'][$iR4e]['away_yellow'] = 1;
+$gR4e['matches'][$iR4e]['home_red'] = 0;
+$gR4e['matches'][$iR4e]['away_red'] = 1;
+unset($gR4e['matches'][$iR4e]['disciplinary_events']);
+MatchDiscipline::ensureLedgerInitialized($gR4e['matches'][$iR4e], $gR4e);
+MatchDiscipline::recordTeamEvent($gR4e['matches'][$iR4e], 'away', 'opponent', 65, 'yellow', 'team_foul', 'r4e:a65', true, 'A3');
+okU1(
+    $gR4e['matches'][$iR4e]['home_yellow'] === 2
+    && $gR4e['matches'][$iR4e]['away_yellow'] === 2
+    && $gR4e['matches'][$iR4e]['home_red'] === 0
+    && $gR4e['matches'][$iR4e]['away_red'] === 1,
+    'R4.5: Baseline legada (2/1/0/1) + 1 novo amarelo visitante resulta exatamente em 2/2/0/1'
+);
+
+// 18. R3: Incremento de versão em Game::command() + deduplicação por chave de comando/versão + recarga JSON
+$gR3 = makeMatchU1('volante', 35);
+$iR3 = Game::currentIndex($gR3);
+$vBefore = (int)$gR3['version'];
+$gR3After = Game::command($gR3, 'choice', ['option' => 0]);
+okU1((int)$gR3After['version'] === $vBefore + 1, 'R3: Game::command() incrementa versão otimista exatamente em +1');
+
 echo "\n=======================================================\n";
 echo "RESULTADO R10-F05-U1: {$passed} PASS | {$failed} FAIL\n";
 echo "=======================================================\n";

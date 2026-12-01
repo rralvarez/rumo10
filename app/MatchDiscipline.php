@@ -43,6 +43,8 @@ final class MatchDiscipline {
     /**
      * Captura baseline disciplinar pré-existente de saves legados em andamento antes de criar disciplinary_events,
      * preservando cartões/expulsões/agregados anteriores sem fabricar eventos históricos.
+     * R4: nunca assume que stats['cards'] equivale a amarelos quando há expulsão direta ou subtipo desconhecido;
+     * reconcilia agregados coletivos inferiores aos cartões comprovados do protagonista e sinaliza inconsistência.
      */
     public static function ensureLedgerInitialized(array &$m, ?array $g = null): void {
         if (isset($m['disciplinary_events']) && is_array($m['disciplinary_events'])) {
@@ -54,17 +56,53 @@ final class MatchDiscipline {
                 $baseline[$k] = max(0, (int)$m[$k]);
             }
         }
-        // Se a partida legada em andamento já tinha cartões do protagonista nas stats mas sem home_yellow/home_red, preserva na baseline do lado do protagonista
+        // Reconcilia cartões comprovados do protagonista sem assumir cards === yellow_cards em expulsões legadas
         if ($g !== null && !empty($g['club'])) {
             $ownSide = self::protagonistSide($g, $m);
             $st = is_array($m['stats'] ?? null) ? $m['stats'] : [];
-            $pYellow = array_key_exists('yellow_cards', $st) ? (int)$st['yellow_cards'] : (int)($st['cards'] ?? 0);
-            $pRed = ((int)($st['red_cards'] ?? 0) > 0 || MatchParticipation::isSentOff($m)) ? 1 : 0;
-            if (!array_key_exists($ownSide . '_yellow', $baseline) && $pYellow > 0) {
-                $baseline[$ownSide . '_yellow'] = $pYellow;
+            $expClass = self::classifyExpulsion($m);
+            $isConflict = ($expClass['outcome'] === 'conflict');
+            $pRed = (!$isConflict && ($expClass['outcome'] !== 'none' || (int)($st['red_cards'] ?? 0) > 0)) ? 1 : 0;
+
+            $pYellow = 0;
+            $yellowUnknown = false;
+            if (array_key_exists('yellow_cards', $st) && is_numeric($st['yellow_cards'])) {
+                $pYellow = max(0, (int)$st['yellow_cards']);
+            } elseif ((int)($st['second_yellow'] ?? 0) > 0 || $expClass['outcome'] === 'second_yellow') {
+                $pYellow = 2;
+            } elseif ($pRed === 0 && !$isConflict) {
+                // Sem expulsão: cards representa advertências amarelas comprovadas
+                $pYellow = max(0, (int)($st['cards'] ?? 0));
+            } elseif ($expClass['outcome'] === 'direct_red' && isset($st['cards']) && is_numeric($st['cards'])) {
+                // Vermelho direto em save legado: cards = yellow_cards + 1 -> amarelos comprovados = max(0, cards - 1)
+                $pYellow = max(0, (int)$st['cards'] - 1);
+            } else {
+                // Subtipo desconhecido ou conflito com apenas cards legado: não inventar amarelos
+                $yellowUnknown = ((int)($st['cards'] ?? 0) > 0);
             }
-            if (!array_key_exists($ownSide . '_red', $baseline) && $pRed > 0) {
-                $baseline[$ownSide . '_red'] = $pRed;
+
+            if ($isConflict) {
+                $baseline['legacy_conflict'] = true;
+            }
+            if ($yellowUnknown) {
+                $baseline['legacy_yellow_unknown'] = true;
+            }
+
+            if ($pYellow > 0) {
+                if (array_key_exists($ownSide . '_yellow', $baseline) && $baseline[$ownSide . '_yellow'] < $pYellow) {
+                    $baseline['inconsistent_legacy_aggregate'] = true;
+                    $baseline[$ownSide . '_yellow'] = $pYellow;
+                } elseif (!array_key_exists($ownSide . '_yellow', $baseline)) {
+                    $baseline[$ownSide . '_yellow'] = $pYellow;
+                }
+            }
+            if ($pRed > 0) {
+                if (array_key_exists($ownSide . '_red', $baseline) && $baseline[$ownSide . '_red'] < $pRed) {
+                    $baseline['inconsistent_legacy_aggregate'] = true;
+                    $baseline[$ownSide . '_red'] = $pRed;
+                } elseif (!array_key_exists($ownSide . '_red', $baseline)) {
+                    $baseline[$ownSide . '_red'] = $pRed;
+                }
             }
             if (!empty($m['team_reduced']) && ($m['expulsion_on_field'] ?? null) !== false) {
                 $baseline['legacy_on_field_red'] = [
@@ -361,14 +399,14 @@ final class MatchDiscipline {
 
     /**
      * Produtor mínimo e idempotente de acontecimentos disciplinares coletivos (companheiros e adversários)
-     * por avanço de segmento esportivo ($span > 0), invariante à granularidade de janelas (taxa exponencial)
-     * e com continuidade disciplinar por atleta abstrato (2º amarelo exige 1º amarelo prévio do mesmo slot).
+     * avaliado estritamente por minuto canônico (1..90) via evaluated_collective_minutes.
+     * R1: garante cronologia estrita (1º amarelo sempre em minuto anterior ao 2º amarelo do mesmo slot).
+     * R2: mesma política probabilística e distribuição esperada independentemente da divisão dos segmentos (90', 15', 1').
      */
     public static function simulateSegmentCollectiveDiscipline(array &$g, array &$m, int $from, int $to): void {
         if ($to <= $from || ($m['status'] ?? '') === 'finalizada') {
             return;
         }
-        // B03: controle por minuto efetivamente avaliado evita multiplicação artificial se janelas forem fragmentadas/sobrepostas
         $m['evaluated_collective_minutes'] = is_array($m['evaluated_collective_minutes'] ?? null)
             ? $m['evaluated_collective_minutes']
             : [];
@@ -391,74 +429,81 @@ final class MatchDiscipline {
             $m['evaluated_collective_discipline'][] = $windowKey;
         }
 
-        // B01: captura baseline legada antes de inicializar ledger sem descartar dados anteriores
+        // B01/R4: captura baseline legada antes de inicializar ledger sem descartar dados anteriores
         self::ensureLedgerInitialized($m, $g);
         $ownSide = self::protagonistSide($g, $m);
         self::ensureCollectiveState($m, $ownSide);
 
-        foreach (['home', 'away'] as $side) {
-            $actor = ($side === $ownSide) ? 'teammate' : 'opponent';
-            $teamName = (string)($m[$side] ?? ($side === 'home' ? 'Mandante' : 'Visitante'));
-            $stateRef = &$m['collective_discipline_state'][$side];
-            $activeClean = [];
-            $activeBooked = [];
-            foreach ($stateRef['slots'] as $slotId => $yCount) {
-                if (in_array($slotId, $stateRef['expelled'], true)) {
-                    continue;
-                }
-                if ($yCount === 0) $activeClean[] = $slotId;
-                elseif ($yCount === 1) $activeBooked[] = $slotId;
-            }
-            $allActive = array_merge($activeClean, $activeBooked);
-            if ($allActive === []) {
-                unset($stateRef);
-                continue;
-            }
+        // Referência documental Competition::simulate(): ~2,2/2,5 amarelos e 1/11 (~9,09%) vermelhos por equipe em 90'
+        $pRedPerMin = (int)round((1.0 - exp(-(-log(1.0 - (1.0 / 11.0))) / 90.0)) * 100000.0);
+        $pYellowTeammatePerMin = (int)round((1.0 - exp(-2.2 / 90.0)) * 100000.0);
+        $pYellowOpponentPerMin = (int)round((1.0 - exp(-2.5 / 90.0)) * 100000.0);
 
-            // Taxa exponencial invariante à fragmentação: P = 1 - exp(-lambda * dt / 90)
-            $lambdaYellow = ($actor === 'teammate') ? 2.2 : 2.5;
-            $pYellow = 1.0 - exp(-$lambdaYellow * ($effectiveSpan / 90.0));
-            if ($activeClean !== [] && random_int(1, 10000) <= (int)round($pYellow * 10000.0)) {
-                $slotId = $activeClean[random_int(0, count($activeClean) - 1)];
-                $evMinute = $uncovered[random_int(0, $effectiveSpan - 1)];
-                $recorded = self::recordTeamEvent($m, $side, $actor, $evMinute, 'yellow', 'team_foul', "seg:{$windowKey}:{$side}:y:{$slotId}", true, $slotId);
-                if ($recorded['recorded']) {
-                    $stateRef['slots'][$slotId] = 1;
-                    $activeBooked[] = $slotId;
-                }
-            }
+        // Avaliação estritamente por minuto canônico em ordem crescente -> invariância exata de granularidade e cronologia
+        foreach ($uncovered as $evMinute) {
+            foreach (['home', 'away'] as $side) {
+                $actor = ($side === $ownSide) ? 'teammate' : 'opponent';
+                $teamName = (string)($m[$side] ?? ($side === 'home' ? 'Mandante' : 'Visitante'));
+                $stateRef = &$m['collective_discipline_state'][$side];
 
-            // Vermelho coletivo (referência documental Competition::simulate(): 1/11 por equipe em 90')
-            $lambdaRed = -log(1.0 - (1.0 / 11.0)); // ~0.09531 -> P(90') = 1/11 exato em qualquer partição
-            $pRed = 1.0 - exp(-$lambdaRed * ($effectiveSpan / 90.0));
-            if (random_int(1, 10000) <= (int)round($pRed * 10000.0)) {
-                $evMinute = $uncovered[random_int(0, $effectiveSpan - 1)];
-                // B03: segundo amarelo SOMENTE se existir atleta abstrato já advertido (1 amarelo prévio)
-                if ($activeBooked !== [] && random_int(1, 100) <= 60) {
-                    $slotId = $activeBooked[random_int(0, count($activeBooked) - 1)];
-                    $cardType = 'second_yellow';
-                } else {
-                    $pool = array_values(array_diff($allActive, $stateRef['expelled']));
-                    if ($pool === []) {
-                        unset($stateRef);
+                $activeClean = [];
+                $activeBookedPrior = []; // R1: somente slots advertidos em minutos ANTERIORES a $evMinute
+                foreach ($stateRef['slots'] as $slotId => $yCount) {
+                    if (in_array($slotId, $stateRef['expelled'], true)) {
                         continue;
                     }
-                    $slotId = $pool[random_int(0, count($pool) - 1)];
-                    $cardType = 'direct_red';
+                    if ($yCount === 0) $activeClean[] = $slotId;
+                    elseif ($yCount === 1) $activeBookedPrior[] = $slotId;
                 }
-                $recorded = self::recordTeamEvent($m, $side, $actor, $evMinute, $cardType, 'team_expulsion', "seg:{$windowKey}:{$side}:r:{$slotId}", true, $slotId);
-                if ($recorded['recorded']) {
-                    if ($cardType === 'second_yellow') {
-                        $stateRef['slots'][$slotId] = 2;
+                $allActive = array_merge($activeClean, $activeBookedPrior);
+                if ($allActive === []) {
+                    unset($stateRef);
+                    continue;
+                }
+
+                // 1. Amarelo coletivo neste minuto canônico (escala 1..100000 para precisão por minuto)
+                $pY = ($actor === 'teammate') ? $pYellowTeammatePerMin : $pYellowOpponentPerMin;
+                $bookedThisMin = null;
+                if ($activeClean !== [] && random_int(1, 100000) <= $pY) {
+                    $slotId = $activeClean[random_int(0, count($activeClean) - 1)];
+                    $recorded = self::recordTeamEvent($m, $side, $actor, $evMinute, 'yellow', 'team_foul', "min:{$evMinute}:{$side}:y:{$slotId}", true, $slotId);
+                    if ($recorded['recorded']) {
+                        $stateRef['slots'][$slotId] = 1;
+                        $bookedThisMin = $slotId;
                     }
-                    $stateRef['expelled'][] = $slotId;
-                    $desc = $cardType === 'second_yellow'
-                        ? "Expulsão! Um jogador de {$teamName} recebe o segundo cartão amarelo e vai para o chuveiro."
-                        : "Cartão vermelho direto! Um jogador de {$teamName} é expulso da partida.";
-                    $m['log'][] = ['minute' => $evMinute, 'text' => $desc, 'source' => 'collective_discipline'];
                 }
+
+                // 2. Vermelho coletivo neste minuto canônico (2º amarelo SOMENTE de $activeBookedPrior, nunca do mesmo minuto)
+                if (random_int(1, 100000) <= $pRedPerMin) {
+                    if ($activeBookedPrior !== [] && random_int(1, 100) <= 60) {
+                        $slotId = $activeBookedPrior[random_int(0, count($activeBookedPrior) - 1)];
+                        $cardType = 'second_yellow';
+                    } else {
+                        $pool = array_values(array_diff($allActive, $stateRef['expelled']));
+                        if ($bookedThisMin !== null) {
+                            $pool = array_values(array_diff($pool, [$bookedThisMin]));
+                        }
+                        if ($pool === []) {
+                            unset($stateRef);
+                            continue;
+                        }
+                        $slotId = $pool[random_int(0, count($pool) - 1)];
+                        $cardType = 'direct_red';
+                    }
+                    $recorded = self::recordTeamEvent($m, $side, $actor, $evMinute, $cardType, 'team_expulsion', "min:{$evMinute}:{$side}:r:{$slotId}", true, $slotId);
+                    if ($recorded['recorded']) {
+                        if ($cardType === 'second_yellow') {
+                            $stateRef['slots'][$slotId] = 2;
+                        }
+                        $stateRef['expelled'][] = $slotId;
+                        $desc = $cardType === 'second_yellow'
+                            ? "Expulsão! Um jogador de {$teamName} recebe o segundo cartão amarelo e vai para o chuveiro."
+                            : "Cartão vermelho direto! Um jogador de {$teamName} é expulso da partida.";
+                        $m['log'][] = ['minute' => $evMinute, 'text' => $desc, 'source' => 'collective_discipline'];
+                    }
+                }
+                unset($stateRef);
             }
-            unset($stateRef);
         }
         self::syncCollectiveCounters($m);
     }
