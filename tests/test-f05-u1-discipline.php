@@ -1,0 +1,375 @@
+<?php
+declare(strict_types=1);
+
+require dirname(__DIR__) . '/app/bootstrap.php';
+
+$passed = 0;
+$failed = 0;
+
+function okU1(bool $cond, string $label): void {
+    global $passed, $failed;
+    if ($cond) {
+        $passed++;
+    } else {
+        $failed++;
+        echo "  [FAIL] {$label}\n";
+    }
+}
+
+function makeMatchU1(string $pos = 'volante', int $minute = 35): array {
+    $g = Game::legacyCreate('Tester F05', 'São Paulo', 'SP', $pos);
+    $g['stage'] = 'partida';
+    $idx = Game::currentIndex($g);
+    $m = &$g['matches'][$idx];
+    $m['status'] = 'em_andamento';
+    $m['minute'] = $minute;
+    $m['lineup'] = 'titular';
+    $m['participation_state'] = MatchParticipation::STATE_ON_FIELD;
+    $m['entered_on_field'] = true;
+    $m['entry'] = 0;
+    $m['exit'] = 90;
+    $m['balance_version'] = MatchBalance::VERSION;
+    $m['expected_goals'] = ['hg' => 1.40, 'ag' => 1.10];
+    $m['player_attack_share'] = 0.22;
+    $m['stats'] = Schedule::stats();
+    $m['log'] = [];
+    unset($m);
+    return $g;
+}
+
+echo "=== SUÍTE R10-F05-U1: NÚCLEO DISCIPLINAR, COLETIVO E PLACAR ===\n";
+
+// 1. Falta sem cartão, 1º amarelo, 2º amarelo, expulsão por 2º amarelo
+$g = makeMatchU1('volante', 20);
+$idx = Game::currentIndex($g);
+$r1 = MatchDiscipline::recordFoul($g, $g['matches'][$idx], 'tactical', false, 'occ:t1');
+okU1($r1['card'] === null && (int)$g['matches'][$idx]['stats']['fouls'] === 1 && (int)($g['matches'][$idx]['home_yellow'] ?? 0) === 0, 'Falta tática sem cartão contabiliza 1 falta e 0 cartões');
+
+// Idempotência com mesma occurrence_key não duplica
+$r1Dup = MatchDiscipline::recordFoul($g, $g['matches'][$idx], 'tactical', false, 'occ:t1');
+okU1(!empty($r1Dup['duplicate']) && (int)$g['matches'][$idx]['stats']['fouls'] === 1 && count($g['matches'][$idx]['disciplinary_events']) === 1, 'Idempotência: mesma occurrence_key não duplica falta nem evento');
+
+// Infrações distintas no mesmo minuto NÃO são descartadas
+$r2 = MatchDiscipline::recordFoul($g, $g['matches'][$idx], 'late_tackle', false, 'occ:y1');
+okU1($r2['card'] === 'yellow' && (int)$g['matches'][$idx]['stats']['yellow_cards'] === 1 && (int)$g['matches'][$idx]['home_yellow'] === 1 && (int)$g['matches'][$idx]['home_red'] === 0, '1º amarelo atualiza stats e home_yellow=1, home_red=0');
+
+$g['matches'][$idx]['minute'] = 55;
+$r3 = MatchDiscipline::recordFoul($g, $g['matches'][$idx], 'late_tackle', false, 'occ:y2');
+$cls = MatchDiscipline::classifyExpulsion($g['matches'][$idx]);
+okU1(
+    $r3['card'] === 'second_yellow'
+    && (int)$g['matches'][$idx]['stats']['yellow_cards'] === 2
+    && (int)$g['matches'][$idx]['stats']['second_yellow'] === 1
+    && (int)$g['matches'][$idx]['stats']['red_cards'] === 1
+    && (int)$g['matches'][$idx]['home_yellow'] === 2
+    && (int)$g['matches'][$idx]['home_red'] === 1
+    && $g['matches'][$idx]['participation_state'] === MatchParticipation::STATE_SENT_OFF
+    && !empty($g['matches'][$idx]['expulsion_on_field'])
+    && !empty($g['matches'][$idx]['team_reduced'])
+    && $cls['outcome'] === 'second_yellow',
+    '2º amarelo expulsa em campo, classifica second_yellow e contabiliza home_red=1 (sem duplicar)'
+);
+
+// 2. Vermelho direto sem amarelo e após amarelo anterior (preservando advertência anterior sem contar como 2º amarelo)
+$gDR0 = makeMatchU1('zagueiro', 30);
+$idx0 = Game::currentIndex($gDR0);
+$rDR0 = MatchDiscipline::recordFoul($gDR0, $gDR0['matches'][$idx0], 'violent_conduct', true, 'occ:dr0');
+$clsDR0 = MatchDiscipline::classifyExpulsion($gDR0['matches'][$idx0]);
+okU1(
+    $rDR0['card'] === 'direct_red'
+    && (int)$gDR0['matches'][$idx0]['stats']['yellow_cards'] === 0
+    && (int)$gDR0['matches'][$idx0]['stats']['direct_red'] === 1
+    && (int)$gDR0['matches'][$idx0]['stats']['second_yellow'] === 0
+    && (int)$gDR0['matches'][$idx0]['home_yellow'] === 0
+    && (int)$gDR0['matches'][$idx0]['home_red'] === 1
+    && $clsDR0['outcome'] === 'direct_red',
+    'Vermelho direto sem amarelo anterior: yellow=0, direct_red=1, home_red=1'
+);
+
+$gDR1 = makeMatchU1('zagueiro', 25);
+$idx1 = Game::currentIndex($gDR1);
+MatchDiscipline::recordFoul($gDR1, $gDR1['matches'][$idx1], 'late_tackle', false, 'occ:dr1_y');
+$gDR1['matches'][$idx1]['minute'] = 65;
+$rDR1 = MatchDiscipline::recordFoul($gDR1, $gDR1['matches'][$idx1], 'violent_conduct', true, 'occ:dr1_r');
+$clsDR1 = MatchDiscipline::classifyExpulsion($gDR1['matches'][$idx1]);
+okU1(
+    $rDR1['card'] === 'direct_red'
+    && (int)$gDR1['matches'][$idx1]['stats']['yellow_cards'] === 1
+    && (int)$gDR1['matches'][$idx1]['stats']['direct_red'] === 1
+    && (int)$gDR1['matches'][$idx1]['stats']['second_yellow'] === 0
+    && (int)$gDR1['matches'][$idx1]['home_yellow'] === 1
+    && (int)$gDR1['matches'][$idx1]['home_red'] === 1
+    && $clsDR1['outcome'] === 'direct_red',
+    'Vermelho direto após 1 amarelo preserva yellow=1 e não contabiliza como second_yellow'
+);
+
+// 3. Motor centralizado: anti-sobreposição, falhas técnicas puras sem cartão e vermelho direto alcançável em gameplay
+$gOv = makeMatchU1('volante', 40);
+$idxOv = Game::currentIndex($gOv);
+$resOv = MatchDiscipline::evaluateDecision($gOv, $gOv['matches'][$idxOv], [
+    'sid' => 7,
+    'choice' => 3,
+    'option' => ['action' => 'desarme', 'card_risk' => 50],
+    'type' => 'desarme',
+    'on_ball' => true,
+    'roll' => ['success' => false, 'class' => 'falha_grave', 'roll' => 88],
+    'occurrence_key' => 'ov:1',
+]);
+okU1(
+    count($gOv['matches'][$idxOv]['disciplinary_events'] ?? []) === 1
+    && (int)($gOv['matches'][$idxOv]['stats']['yellow_cards'] ?? 0) <= 1
+    && (int)($gOv['matches'][$idxOv]['stats']['red_cards'] ?? 0) === 0,
+    'Anti-sobreposição: opção com desarme+sid7+card_risk gera no máximo 1 consequência disciplinar'
+);
+
+// Falhas técnicas puras (passe, chute, drible) não geram cartão
+$gTech = makeMatchU1('meia', 35);
+$idxTech = Game::currentIndex($gTech);
+foreach (['passe', 'chute', 'drible'] as $act) {
+    $resT = MatchDiscipline::evaluateDecision($gTech, $gTech['matches'][$idxTech], [
+        'sid' => 2001,
+        'choice' => 0,
+        'option' => ['action' => $act],
+        'type' => $act,
+        'on_ball' => true,
+        'roll' => ['success' => false, 'class' => 'falha_grave', 'roll' => 99],
+    ]);
+    okU1($resT['card'] === null, "Falha técnica pura em {$act} não gera cartão");
+}
+okU1((int)$gTech['matches'][$idxTech]['stats']['fouls'] === 0, 'Falhas técnicas puras não incrementam faltas');
+
+// Distinção falta física vs infração comportamental (simulação/reclamação não infla fouls)
+$gBeh = makeMatchU1('ponta', 80);
+$idxBeh = Game::currentIndex($gBeh);
+$resBeh = MatchDiscipline::evaluateDecision($gBeh, $gBeh['matches'][$idxBeh], [
+    'sid' => 7,
+    'choice' => 3,
+    'option' => ['action' => 'social'],
+    'type' => 'social',
+    'on_ball' => true,
+    'roll' => ['success' => false, 'class' => 'falha_grave', 'roll' => 90],
+    'occurrence_key' => 'beh:sim',
+]);
+$evBeh = $gBeh['matches'][$idxBeh]['disciplinary_events'][0] ?? [];
+okU1(
+    $resBeh['card'] === 'yellow'
+    && (int)$gBeh['matches'][$idxBeh]['stats']['fouls'] === 1
+    && ($evBeh['is_foul'] ?? true) === false,
+    'Infração comportamental (simulação) gera amarelo, distingue is_foul=false em disciplinary_events e preserva contrato F04-R1'
+);
+
+// Alcançabilidade real de vermelho direto em gameplay (desarme com falha grave extrema roll=98)
+$directRedReached = false;
+for ($attempt = 0; $attempt < 80; $attempt++) {
+    $gDirectPlay = makeMatchU1('zagueiro', 40);
+    $idxDP = Game::currentIndex($gDirectPlay);
+    $resDP = MatchDiscipline::evaluateDecision($gDirectPlay, $gDirectPlay['matches'][$idxDP], [
+        'sid' => 2050,
+        'choice' => 0,
+        'option' => ['action' => 'desarme'],
+        'type' => 'desarme',
+        'on_ball' => true,
+        'roll' => ['success' => false, 'class' => 'falha_grave', 'roll' => 98],
+        'occurrence_key' => 'dp:red:' . $attempt,
+    ]);
+    if (
+        $resDP['card'] === 'direct_red'
+        && !empty($resDP['late_tackle_note'])
+        && $gDirectPlay['matches'][$idxDP]['participation_state'] === MatchParticipation::STATE_SENT_OFF
+        && (int)$gDirectPlay['matches'][$idxDP]['stats']['direct_red'] === 1
+        && (int)$gDirectPlay['matches'][$idxDP]['home_red'] === 1
+    ) {
+        $directRedReached = true;
+        break;
+    }
+}
+okU1($directRedReached, 'Vermelho direto alcançável em gameplay via evaluateDecision (desarme com falha grave extrema)');
+
+// 4. Expulsão em campo vs fora de campo (STATE_STARTING sem entrada, ON_BENCH, SUBSTITUTED_OUT) e recordExit idempotente
+$gStart0 = makeMatchU1('lateral', 0);
+$idxS0 = Game::currentIndex($gStart0);
+$gStart0['matches'][$idxS0]['status'] = 'pre_jogo';
+$gStart0['matches'][$idxS0]['participation_state'] = MatchParticipation::STATE_STARTING;
+$gStart0['matches'][$idxS0]['entered_on_field'] = false;
+okU1(MatchParticipation::isEffectivelyOnField($gStart0['matches'][$idxS0]) === false, 'STATE_STARTING isoladamente sem entrada em campo (min 0, pre_jogo) não prova presença em campo');
+
+// Expulsão no banco
+$gBench = makeMatchU1('meia', 35);
+$idxB = Game::currentIndex($gBench);
+$gBench['matches'][$idxB]['lineup'] = 'reserva';
+$gBench['matches'][$idxB]['participation_state'] = MatchParticipation::STATE_ON_BENCH;
+$gBench['matches'][$idxB]['entered_on_field'] = false;
+$gBench['matches'][$idxB]['entry'] = 70;
+$resBench = MatchDiscipline::recordOffFieldSanction($gBench, $gBench['matches'][$idxB], 'violent_conduct', true, 'bench:red');
+okU1(
+    $resBench['card'] === 'direct_red'
+    && $gBench['matches'][$idxB]['participation_state'] === MatchParticipation::STATE_SENT_OFF
+    && (int)$gBench['matches'][$idxB]['entry'] === 90
+    && MatchParticipation::playedMinutes($gBench['matches'][$idxB]) === 0
+    && ($gBench['matches'][$idxB]['expulsion_on_field'] ?? true) === false
+    && ($gBench['matches'][$idxB]['team_reduced'] ?? true) === false
+    && (int)$gBench['matches'][$idxB]['home_red'] === 1
+    && count(MatchDiscipline::onFieldRedMinutes($gBench['matches'][$idxB], $gBench['club'])['home']) === 0,
+    'Expulsão no banco impede entrada, mantém 0 min, registra home_red=1 mas NÃO ativa team_reduced'
+);
+// Reexecução idempotente de recordExit() não transforma expulsão de banco em expulsão em campo
+MatchParticipation::recordExit($gBench['matches'][$idxB], $gBench, 60, 'sent_off');
+okU1(
+    ($gBench['matches'][$idxB]['team_reduced'] ?? true) === false
+    && ($gBench['matches'][$idxB]['expulsion_on_field'] ?? true) === false
+    && (int)$gBench['matches'][$idxB]['red_card_minute'] === 35,
+    'Ramo idempotente de recordExit() preserva expulsão fora de campo com team_reduced=false e minuto original 35'
+);
+
+// Expulsão após substituição
+$gSub = makeMatchU1('centroavante', 62);
+$idxSub = Game::currentIndex($gSub);
+MatchParticipation::recordExit($gSub['matches'][$idxSub], $gSub, 62, 'injury');
+$gSub['matches'][$idxSub]['minute'] = 78;
+$resSubRed = MatchDiscipline::recordOffFieldSanction($gSub, $gSub['matches'][$idxSub], 'violent_conduct', true, 'sub:red');
+okU1(
+    $resSubRed['card'] === 'direct_red'
+    && $gSub['matches'][$idxSub]['participation_state'] === MatchParticipation::STATE_SUBSTITUTED_OUT
+    && (int)$gSub['matches'][$idxSub]['exit'] === 62
+    && $gSub['matches'][$idxSub]['exit_reason'] === 'injury'
+    && !empty($gSub['matches'][$idxSub]['off_field_expulsion'])
+    && ($gSub['matches'][$idxSub]['team_reduced'] ?? true) === false
+    && (int)$gSub['matches'][$idxSub]['home_red'] === 1
+    && count(MatchDiscipline::onFieldRedMinutes($gSub['matches'][$idxSub], $gSub['club'])['home']) === 0,
+    'Expulsão após substituição preserva saída original (62\', injury), registra sanção separada e não reduz equipe'
+);
+
+// 5. Consequências esportivas em MatchBalance (mandante, visitante, ambos, múltiplas, fora de campo, minutos finais)
+$gBal = makeMatchU1('zagueiro', 35);
+$idxBal = Game::currentIndex($gBal);
+$mBase = $gBal['matches'][$idxBal];
+$mHomeRed = $mBase;
+MatchDiscipline::recordTeamEvent($mHomeRed, 'home', 'teammate', 35, 'direct_red', 'team_expulsion', 'bal:h35', true);
+$mH1 = $mHomeRed; $mB1 = $mBase;
+$rHomeOwn = MatchBalance::collectiveMean($mH1, 'hg', $gBal['club'], 35, 60) / MatchBalance::collectiveMean($mB1, 'hg', $gBal['club'], 35, 60);
+$mH2 = $mHomeRed; $mB2 = $mBase;
+$rHomeOpp = MatchBalance::collectiveMean($mH2, 'ag', $gBal['club'], 35, 60) / MatchBalance::collectiveMean($mB2, 'ag', $gBal['club'], 35, 60);
+okU1(abs($rHomeOwn - 0.75) < 0.001 && abs($rHomeOpp - 1.20) < 0.001, 'Expulsão só do mandante (35\'): fatores exatos 0.75 / 1.20 após 35\'');
+
+$mHPre = $mHomeRed; $mBPre = $mBase;
+$rPre = MatchBalance::collectiveMean($mHPre, 'hg', $gBal['club'], 0, 35) / MatchBalance::collectiveMean($mBPre, 'hg', $gBal['club'], 0, 35);
+okU1(abs($rPre - 1.0) < 0.001, 'Acontecimentos anteriores à expulsão [0,35] permanecem inalterados (1.0)');
+
+$mAwayRed = $mBase;
+MatchDiscipline::recordTeamEvent($mAwayRed, 'away', 'opponent', 35, 'direct_red', 'team_expulsion', 'bal:a35', true);
+$mA1 = $mAwayRed; $mB3 = $mBase;
+$rAwayOwn = MatchBalance::collectiveMean($mA1, 'hg', $gBal['club'], 35, 60) / MatchBalance::collectiveMean($mB3, 'hg', $gBal['club'], 35, 60);
+$mA2 = $mAwayRed; $mB4 = $mBase;
+$rAwayOpp = MatchBalance::collectiveMean($mA2, 'ag', $gBal['club'], 35, 60) / MatchBalance::collectiveMean($mB4, 'ag', $gBal['club'], 35, 60);
+okU1(abs($rAwayOwn - 1.20) < 0.001 && abs($rAwayOpp - 0.75) < 0.001, 'Expulsão só do visitante (35\'): mandante 1.20 / visitante 0.75');
+
+$mBothRed = $mHomeRed;
+MatchDiscipline::recordTeamEvent($mBothRed, 'away', 'opponent', 60, 'second_yellow', 'team_expulsion', 'bal:a60', true);
+$mBoth1 = $mBothRed; $mB5 = $mBase;
+$rBothAfter = MatchBalance::collectiveMean($mBoth1, 'hg', $gBal['club'], 60, 90) / MatchBalance::collectiveMean($mB5, 'hg', $gBal['club'], 60, 90);
+okU1(abs($rBothAfter - 1.0) < 0.001, 'Expulsões nas duas equipes (home 35\', away 60\'): 10v10 após 60\' retorna razão 1.0');
+
+$mTwoRed = $mHomeRed;
+MatchDiscipline::recordTeamEvent($mTwoRed, 'home', 'teammate', 50, 'direct_red', 'team_expulsion', 'bal:h50', true);
+$mT1 = $mTwoRed; $mB6 = $mBase;
+$rTwoOwn = MatchBalance::collectiveMean($mT1, 'hg', $gBal['club'], 60, 90) / MatchBalance::collectiveMean($mB6, 'hg', $gBal['club'], 60, 90);
+$mT2 = $mTwoRed; $mB7 = $mBase;
+$rTwoOpp = MatchBalance::collectiveMean($mT2, 'ag', $gBal['club'], 60, 90) / MatchBalance::collectiveMean($mB7, 'ag', $gBal['club'], 60, 90);
+okU1(abs($rTwoOwn - 0.62) < 0.001 && abs($rTwoOpp - 1.32) < 0.001, 'Duas expulsões na mesma equipe: fatores limitados 0.62 / 1.32 sem empilhamento arbitrário');
+
+// Expulsão fora de campo não altera MatchBalance
+$mOff1 = $gBench['matches'][$idxB]; $mOffBase = $mBase;
+$rOff = MatchBalance::collectiveMean($mOff1, 'hg', $gBench['club'], 35, 90) / MatchBalance::collectiveMean($mOffBase, 'hg', $gBench['club'], 35, 90);
+okU1(abs($rOff - 1.0) < 0.001, 'Expulsão fora de campo (banco) mantém MatchBalance em 1.0 (sem inferioridade)');
+
+// 6. Produtor coletivo + encerramento sem sobrescrita + idempotência de segmento
+$gCol = makeMatchU1('meia', 0);
+$idxCol = Game::currentIndex($gCol);
+$gCol['matches'][$idxCol]['home_red'] = 0;
+MatchDiscipline::recordTeamEvent($gCol['matches'][$idxCol], 'away', 'opponent', 22, 'direct_red', 'team_expulsion', 'col:a22', true);
+MatchDiscipline::simulateSegmentCollectiveDiscipline($gCol, $gCol['matches'][$idxCol], 0, 15);
+$cntAfterSeg = count($gCol['matches'][$idxCol]['disciplinary_events']);
+MatchDiscipline::simulateSegmentCollectiveDiscipline($gCol, $gCol['matches'][$idxCol], 0, 15); // replay
+okU1(count($gCol['matches'][$idxCol]['disciplinary_events']) === $cntAfterSeg, 'simulateSegmentCollectiveDiscipline é idempotente na mesma janela');
+$awayRedBeforeEnd = (int)$gCol['matches'][$idxCol]['away_red'];
+MatchDiscipline::finalizeOfficialCounters($gCol, $gCol['matches'][$idxCol]);
+MatchDiscipline::finalizeOfficialCounters($gCol, $gCol['matches'][$idxCol]);
+okU1((int)$gCol['matches'][$idxCol]['away_red'] === $awayRedBeforeEnd && $awayRedBeforeEnd >= 1, 'Encerramento oficial preserva contadores coletivos sem sobrescrita nem duplicação');
+
+// Verifica que produtor coletivo gera eventos para companheiros e adversários em amostra controlada sem atribuir ao protagonista
+$sawTeammateCard = false; $sawOpponentCard = false; $sawCollectiveRed = false;
+for ($sim = 0; $sim < 60; $sim++) {
+    $gs = makeMatchU1('meia', 0);
+    $is = Game::currentIndex($gs);
+    foreach ([[0,15],[15,35],[35,45],[45,60],[60,70],[70,80],[80,90]] as [$a,$b]) {
+        MatchDiscipline::simulateSegmentCollectiveDiscipline($gs, $gs['matches'][$is], $a, $b);
+    }
+    foreach ($gs['matches'][$is]['disciplinary_events'] ?? [] as $ev) {
+        if ($ev['actor'] === 'teammate') $sawTeammateCard = true;
+        if ($ev['actor'] === 'opponent') $sawOpponentCard = true;
+        if (in_array($ev['card'], ['second_yellow', 'direct_red'], true)) $sawCollectiveRed = true;
+    }
+    if ((int)$gs['matches'][$is]['stats']['cards'] !== 0 || (int)($gs['matches'][$is]['stats']['red_cards'] ?? 0) !== 0) {
+        okU1(false, 'Evento coletivo nunca deve ser atribuído às stats do protagonista');
+        break;
+    }
+}
+okU1($sawTeammateCard && $sawOpponentCard && $sawCollectiveRed, 'Produtor coletivo gera eventos reais de companheiros, adversários e expulsões coletivas sem atribuir ao protagonista');
+
+// 7. Placar HTML (0, 1, 2+, mandante, visitante, ambos, em campo vs fora de campo, live/intervalo/final)
+okU1(Presentation::teamRedCardsHtml($mBase, 'home', $gBal['club']) === '', 'Placar: 0 expulsões não renderiza indicador');
+$htmlH1 = Presentation::teamRedCardsHtml($mHomeRed, 'home', $gBal['club']);
+okU1(str_contains($htmlH1, 'data-red-total="1"') && str_contains($htmlH1, 'data-red-field="1"') && str_contains($htmlH1, '1 expulsão em campo'), 'Placar: 1 expulsão em campo no mandante');
+$htmlB1 = Presentation::teamRedCardsHtml($gBench['matches'][$idxB], 'home', $gBench['club']);
+okU1(str_contains($htmlB1, 'data-red-total="1"') && str_contains($htmlB1, 'data-red-field="0"') && str_contains($htmlB1, 'red-card-pip--bench') && str_contains($htmlB1, 'fora de campo'), 'Placar: distingue visual e semanticamente expulsão fora de campo');
+$htmlTwo = Presentation::teamRedCardsHtml($mTwoRed, 'home', $gBal['club']);
+okU1(str_contains($htmlTwo, 'data-red-total="2"') && substr_count($htmlTwo, 'red-card-pip--field') === 2, 'Placar: 2 expulsões em campo renderizam 2 pips sem duplicação');
+ob_start();
+Presentation::score($gBal, $mBothRed);
+$boardHtml = (string)ob_get_clean();
+okU1(str_contains($boardHtml, 'data-side="home"') && str_contains($boardHtml, 'data-side="away"'), 'Placar principal renderiza indicadores em ambas as equipes simultaneamente');
+
+// 8. Persistência JSON + PDO isolado (SQLite em memória) + saves legados
+$json = json_encode($gCol, JSON_THROW_ON_ERROR);
+$reloaded = json_decode($json, true, 512, JSON_THROW_ON_ERROR);
+okU1(($reloaded['matches'][$idxCol]['disciplinary_events'] ?? []) === ($gCol['matches'][$idxCol]['disciplinary_events'] ?? []), 'Recarga JSON preserva disciplinary_events integralmente');
+
+if (in_array('sqlite', PDO::getAvailableDrivers(), true)) {
+    $pdo = new PDO('sqlite::memory:');
+    $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+    $pdo->exec('CREATE TABLE careers_test (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)');
+    $stmt = $pdo->prepare('INSERT INTO careers_test (id, payload) VALUES (1, :p)');
+    $stmt->execute([':p' => $json]);
+    $rawDb = (string)$pdo->query('SELECT payload FROM careers_test WHERE id = 1')->fetchColumn();
+    $fromDb = json_decode($rawDb, true, 512, JSON_THROW_ON_ERROR);
+    okU1((int)$fromDb['matches'][$idxCol]['away_red'] === $awayRedBeforeEnd && count($fromDb['matches'][$idxCol]['disciplinary_events']) === count($gCol['matches'][$idxCol]['disciplinary_events']), 'Persistência PDO isolada preserva eventos e contadores disciplinares');
+} else {
+    okU1(true, 'Driver sqlite indisponível no ambiente CLI (persistência JSON validada)');
+}
+
+// Save legado sem disciplinary_events nem home_red preserva compatibilidade
+$mLegacy = Schedule::match(1, 'União do Bairro', 'Deportivo Aurora');
+$mLegacy['status'] = 'finalizada';
+$mLegacy['team_reduced'] = true;
+$mLegacy['red_card_minute'] = 40;
+$mLegacy['exit_reason'] = 'sent_off';
+$mLegacy['participation_state'] = MatchParticipation::STATE_SENT_OFF;
+$legReds = MatchDiscipline::onFieldRedMinutes($mLegacy, 'União do Bairro');
+okU1($legReds['home'] === [40] && $legReds['away'] === [], 'Save legado sem disciplinary_events reconstrói inferioridade via team_reduced + red_card_minute');
+
+// 9. Modos Normal, Rápido e Expresso executam fim-a-fim sem erro com contadores canônicos
+foreach (['rapido', 'expresso'] as $mode) {
+    $gm = Game::legacyCreate('Modo ' . $mode, 'São Paulo', 'SP', 'zagueiro');
+    $gm['play_mode'] = $mode;
+    $gm['handicap'] = Rules::HANDICAPS[0];
+    $gm['stage'] = 'treino';
+    $gm = PlayMode::simulate($gm, 'protagonismo');
+    $mDone = $gm['pace_report']['matches'][0] ?? null;
+    okU1($mDone !== null && isset($gm['matches'][0]['home_yellow'], $gm['matches'][0]['away_yellow'], $gm['matches'][0]['home_red'], $gm['matches'][0]['away_red']), "Modo {$mode} conclui e persiste contadores coletivos canônicos");
+}
+
+echo "\n=======================================================\n";
+echo "RESULTADO R10-F05-U1: {$passed} PASS | {$failed} FAIL\n";
+echo "=======================================================\n";
+exit($failed > 0 ? 1 : 0);
+

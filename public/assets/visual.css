@@ -698,9 +698,25 @@ main.container {
   max-width: 100%;
 }
 
+.team-meta-flags {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+  max-width: 100%;
+}
+
+.team-home .team-meta-flags {
+  justify-content: flex-end;
+}
+
+.team-away .team-meta-flags {
+  justify-content: flex-start;
+}
+
 .team-user-pill {
   display: inline-block;
-  margin-top: 2px;
   font-size: 9px;
   font-weight: 700;
   text-transform: uppercase;
@@ -710,6 +726,43 @@ main.container {
   background: rgba(215, 255, 96, 0.18);
   color: var(--lime);
   border: 1px solid rgba(215, 255, 96, 0.3);
+}
+
+.team-red-cards {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.32);
+  line-height: 1;
+}
+
+.red-card-pip {
+  display: inline-block;
+  width: 7px;
+  height: 10px;
+  border-radius: 1.5px;
+  flex-shrink: 0;
+}
+
+.red-card-pip--field {
+  background: #ef4444;
+  box-shadow: 0 0 4px rgba(239, 68, 68, 0.55);
+}
+
+.red-card-pip--bench {
+  background: transparent;
+  border: 1.5px solid #f87171;
+  box-sizing: border-box;
+}
+
+.red-card-count {
+  font-size: 9px;
+  font-weight: 800;
+  color: #fca5a5;
+  letter-spacing: 0.2px;
 }
 
 .score-center {
@@ -2153,6 +2206,10 @@ body.post-match-decision .season-recap {
     text-align: center;
     width: 100%;
     min-width: 0;
+  }
+  .in-match .team-home .team-meta-flags,
+  .in-match .team-away .team-meta-flags {
+    justify-content: center;
   }
   .in-match .compact-score .score-team .club-badge,
   .in-match .compact-score .badge-pending {

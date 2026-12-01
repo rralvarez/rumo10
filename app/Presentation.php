@@ -406,11 +406,19 @@ final class Presentation {
         echo '</div>';
         echo '</div>';
 
+        $homeRedHtml = self::teamRedCardsHtml($m, 'home', (string)($g['club'] ?? ''));
+        $awayRedHtml = self::teamRedCardsHtml($m, 'away', (string)($g['club'] ?? ''));
+
         echo '<div class="score-row">';
         echo '<div class="score-team team-home'.($isHomeUser ? ' team-user' : '').'">';
         echo '<div class="team-meta">';
         echo '<span class="team-name" title="'.e(ClubBadge::name($m['home'])).'">'.e(ClubBadge::name($m['home'])).'</span>';
-        if ($isHomeUser) echo '<span class="team-user-pill">Seu clube</span>';
+        if ($isHomeUser || $homeRedHtml !== '') {
+            echo '<div class="team-meta-flags">';
+            if ($homeRedHtml !== '') echo $homeRedHtml;
+            if ($isHomeUser) echo '<span class="team-user-pill">Seu clube</span>';
+            echo '</div>';
+        }
         echo '</div>';
         echo '<div class="team-badge-wrap">';
         ClubBadge::render($m['home']);
@@ -427,7 +435,12 @@ final class Presentation {
         echo '</div>';
         echo '<div class="team-meta">';
         echo '<span class="team-name" title="'.e(ClubBadge::name($m['away'])).'">'.e(ClubBadge::name($m['away'])).'</span>';
-        if ($isAwayUser) echo '<span class="team-user-pill">Seu clube</span>';
+        if ($isAwayUser || $awayRedHtml !== '') {
+            echo '<div class="team-meta-flags">';
+            if ($isAwayUser) echo '<span class="team-user-pill">Seu clube</span>';
+            if ($awayRedHtml !== '') echo $awayRedHtml;
+            echo '</div>';
+        }
         echo '</div>';
         echo '</div>';
         echo '</div>';
@@ -458,6 +471,49 @@ final class Presentation {
         echo '</div>';
         echo '</article>';
     }
+    public static function teamRedCardsHtml(array $m, string $side, string $club = ''): string {
+        $side = ($side === 'away') ? 'away' : 'home';
+        $totalRed = (int)($m[$side . '_red'] ?? 0);
+        $ownSide = (($m['home'] ?? '') === $club && $club !== '') ? 'home' : ((($m['away'] ?? '') === $club && $club !== '') ? 'away' : '');
+        if ($totalRed === 0 && $ownSide === $side && class_exists('MatchParticipation') && MatchParticipation::isSentOff($m)) {
+            $totalRed = 1;
+        }
+        if ($totalRed <= 0) {
+            return '';
+        }
+
+        $onFieldReds = class_exists('MatchDiscipline')
+            ? count(MatchDiscipline::onFieldRedMinutes($m, $club)[$side])
+            : $totalRed;
+        $onFieldReds = min($totalRed, max(0, $onFieldReds));
+        $offFieldReds = max(0, $totalRed - $onFieldReds);
+
+        $plural = $totalRed === 1 ? 'expulsão' : 'expulsões';
+        if ($offFieldReds === 0) {
+            $label = "{$totalRed} {$plural} em campo";
+        } elseif ($onFieldReds === 0) {
+            $label = "{$totalRed} {$plural} fora de campo (equipe sem inferioridade numérica)";
+        } else {
+            $label = "{$totalRed} {$plural} ({$onFieldReds} em campo, {$offFieldReds} fora de campo)";
+        }
+
+        $pips = '';
+        if ($totalRed <= 3) {
+            for ($i = 0; $i < $onFieldReds; $i++) {
+                $pips .= '<span class="red-card-pip red-card-pip--field" aria-hidden="true"></span>';
+            }
+            for ($i = 0; $i < $offFieldReds; $i++) {
+                $pips .= '<span class="red-card-pip red-card-pip--bench" aria-hidden="true"></span>';
+            }
+        } else {
+            $pipClass = $onFieldReds > 0 ? 'red-card-pip--field' : 'red-card-pip--bench';
+            $pips .= '<span class="red-card-pip ' . $pipClass . '" aria-hidden="true"></span>';
+            $pips .= '<span class="red-card-count" aria-hidden="true">×' . e($totalRed) . '</span>';
+        }
+
+        return '<span class="team-red-cards" role="img" aria-label="' . e($label) . '" title="' . e($label) . '" data-side="' . e($side) . '" data-red-total="' . e($totalRed) . '" data-red-field="' . e($onFieldReds) . '">' . $pips . '</span>';
+    }
+
     public static function radio(array $m): void {
         if($m['status']!=='finalizada') return;
         echo '<details class="panel match-radio"><summary>Rádio do jogo · resumo dos lances</summary>';

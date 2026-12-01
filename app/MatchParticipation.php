@@ -1394,20 +1394,60 @@ final class MatchParticipation {
     }
 
     /**
+     * Determina, por evidências canônicas de participação, se o atleta estava efetivamente em campo.
+     * STATE_STARTING isoladamente não é considerado prova suficiente quando não há evidência de entrada em campo.
+     */
+    public static function isEffectivelyOnField(array $m): bool {
+        $state = $m['participation_state'] ?? null;
+        if ($state === self::STATE_ON_FIELD) {
+            return true;
+        }
+        if ($state === self::STATE_STARTING) {
+            if (!empty($m['entered_on_field'])) {
+                return true;
+            }
+            $minute = (int)($m['minute'] ?? 0);
+            $entry = (int)($m['entry'] ?? 0);
+            $status = (string)($m['status'] ?? '');
+            return ($status === 'em_andamento' || $status === 'intervalo') && $minute > 0 && $entry <= $minute;
+        }
+        if (in_array($state, [self::STATE_ON_BENCH, self::STATE_SUBSTITUTED_OUT, self::STATE_NOT_SELECTED, self::STATE_SUSPENDED, self::STATE_FULL_TIME], true)) {
+            return false;
+        }
+        // Fallback conservador para saves legados sem participation_state
+        $lineup = (string)($m['lineup'] ?? '');
+        if ($lineup === 'titular') {
+            $minute = (int)($m['minute'] ?? 0);
+            $entry = (int)($m['entry'] ?? 0);
+            return !empty($m['entered_on_field']) || ($minute > 0 && $entry <= $minute);
+        }
+        if ($lineup === 'reserva') {
+            return !empty($m['entered_on_field']) && (int)($m['minute'] ?? 0) >= (int)($m['entry'] ?? 90);
+        }
+        return false;
+    }
+
+    /**
      * Registra imediatamente uma saída de campo (expulsão, lesão, desgaste ou tática)
      * de forma estritamente idempotente, preservando a primeira saída/expulsão confirmada
      * (inclusive red_card_minute = 0 explicitamente persistido, sem inferir a partir de exit).
+     * Distingue expulsão em campo (reduz equipe) de expulsão no banco ou após substituição (não reduz equipe).
      */
     public static function recordExit(array &$m, array &$g, int $minute, string $reason): void {
         $state = $m['participation_state'] ?? null;
         $hasRedMinuteKey = array_key_exists('red_card_minute', $m) && $m['red_card_minute'] !== null;
         $hasPositiveRedMinute = $hasRedMinuteKey && is_numeric($m['red_card_minute']) && (int)$m['red_card_minute'] > 0;
 
-        // Expulsão já registrada é imutável: preserva minuto (inclusive 0), motivo e estado originais
+        // Expulsão já registrada é imutável: preserva minuto (inclusive 0), motivo, estado e condição em campo originais
         if ($state === self::STATE_SENT_OFF || ($m['exit_reason'] ?? '') === 'sent_off' || $hasPositiveRedMinute) {
             $m['participation_state'] = self::STATE_SENT_OFF;
             $m['exit_reason'] = 'sent_off';
-            $m['team_reduced'] = true;
+            if (array_key_exists('expulsion_on_field', $m)) {
+                $m['team_reduced'] = (bool)$m['expulsion_on_field'];
+            } elseif (!array_key_exists('team_reduced', $m)) {
+                // Preserva compatibilidade com saves legados de expulsão em campo sem expulsion_on_field explícito
+                $m['team_reduced'] = true;
+            }
             return;
         }
 
@@ -1419,10 +1459,24 @@ final class MatchParticipation {
         }
 
         if ($reason === 'sent_off') {
-            $m['exit'] = $minute;
-            $m['participation_state'] = self::STATE_SENT_OFF;
-            $m['exit_reason'] = 'sent_off';
-            $m['team_reduced'] = true;
+            $onField = self::isEffectivelyOnField($m);
+            if ($onField) {
+                $m['exit'] = $minute;
+                $m['entered_on_field'] = true;
+                $m['participation_state'] = self::STATE_SENT_OFF;
+                $m['exit_reason'] = 'sent_off';
+                $m['expulsion_on_field'] = true;
+                $m['team_reduced'] = true;
+            } else {
+                // Expulsão no banco (ou antes da entrada efetiva em campo): impede entrada posterior sem criar minutos nem reduzir equipe
+                $m['entry'] = 90;
+                $m['exit'] = 90;
+                $m['entered_on_field'] = false;
+                $m['participation_state'] = self::STATE_SENT_OFF;
+                $m['exit_reason'] = 'sent_off';
+                $m['expulsion_on_field'] = false;
+                $m['team_reduced'] = false;
+            }
             if (!$hasRedMinuteKey) {
                 $m['red_card_minute'] = $minute;
             }

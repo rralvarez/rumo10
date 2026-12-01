@@ -31,40 +31,536 @@ final class MatchDiscipline {
             ?? [];
     }
 
+    private const BEHAVIORAL_CONTEXTS = ['simulation', 'dissent', 'argument'];
+
     /**
-     * Aplica falta e avalia cartão no protagonista com distinção entre falta tática e infrações disciplinares.
+     * Retorna o lado do protagonista na partida ('home' ou 'away').
      */
-    public static function recordFoul(array &$g, array &$m, string $context, bool $severe = false): array {
+    public static function protagonistSide(array $g, array $m): string {
+        return (($m['home'] ?? '') === ($g['club'] ?? '')) ? 'home' : 'away';
+    }
+
+    /**
+     * Registra evento disciplinar canônico na lista da partida de forma idempotente.
+     *
+     * @param array<string,mixed> $event
+     * @return array{recorded:bool,event:array<string,mixed>}
+     */
+    public static function appendEvent(array &$m, array $event): array {
+        $m['disciplinary_events'] = is_array($m['disciplinary_events'] ?? null) ? $m['disciplinary_events'] : [];
+        $id = (string)($event['id'] ?? '');
+        $occ = (string)($event['occurrence_key'] ?? '');
+        foreach ($m['disciplinary_events'] as $existing) {
+            if (!is_array($existing)) {
+                continue;
+            }
+            if (($id !== '' && ($existing['id'] ?? '') === $id)
+                || ($occ !== '' && ($existing['occurrence_key'] ?? '') === $occ)
+            ) {
+                return ['recorded' => false, 'event' => $existing];
+            }
+        }
+        $m['disciplinary_events'][] = $event;
+        self::syncCollectiveCounters($m);
+        return ['recorded' => true, 'event' => $event];
+    }
+
+    /**
+     * Recalcula os contadores coletivos canônicos (home_yellow, away_yellow, home_red, away_red)
+     * e minutos de expulsão em campo a partir de disciplinary_events, sem duplicação e sem sobrescrever agregados legados.
+     */
+    public static function syncCollectiveCounters(array &$m): void {
+        if (!isset($m['disciplinary_events']) || !is_array($m['disciplinary_events'])) {
+            return;
+        }
+        $counts = [
+            'home_yellow' => 0,
+            'away_yellow' => 0,
+            'home_red' => 0,
+            'away_red' => 0,
+        ];
+        $onFieldRedMinutes = ['home' => [], 'away' => []];
+        $seenEventIds = [];
+        foreach ($m['disciplinary_events'] as $ev) {
+            if (!is_array($ev)) {
+                continue;
+            }
+            $eid = (string)($ev['id'] ?? '');
+            if ($eid !== '' && isset($seenEventIds[$eid])) {
+                continue;
+            }
+            if ($eid !== '') {
+                $seenEventIds[$eid] = true;
+            }
+            $side = ($ev['side'] ?? 'home') === 'away' ? 'away' : 'home';
+            $card = $ev['card'] ?? null;
+            if ($card === 'yellow') {
+                $counts[$side . '_yellow']++;
+            } elseif ($card === 'second_yellow') {
+                $counts[$side . '_yellow']++;
+                $counts[$side . '_red']++;
+                if (!empty($ev['on_field'])) {
+                    $onFieldRedMinutes[$side][] = max(0, (int)($ev['minute'] ?? 0));
+                }
+            } elseif ($card === 'direct_red') {
+                $counts[$side . '_red']++;
+                if (!empty($ev['on_field'])) {
+                    $onFieldRedMinutes[$side][] = max(0, (int)($ev['minute'] ?? 0));
+                }
+            }
+        }
+        sort($onFieldRedMinutes['home']);
+        sort($onFieldRedMinutes['away']);
+        $m['home_yellow'] = $counts['home_yellow'];
+        $m['away_yellow'] = $counts['away_yellow'];
+        $m['home_red'] = $counts['home_red'];
+        $m['away_red'] = $counts['away_red'];
+        $m['home_on_field_red_minutes'] = $onFieldRedMinutes['home'];
+        $m['away_on_field_red_minutes'] = $onFieldRedMinutes['away'];
+    }
+
+    /**
+     * Retorna os minutos ordenados de expulsões em campo por equipe (home/away),
+     * preservando retrocompatibilidade com partidas legadas que possuem apenas team_reduced + red_card_minute.
+     *
+     * @return array{home:list<int>,away:list<int>}
+     */
+    public static function onFieldRedMinutes(array $m, ?string $protagonistClub = null): array {
+        $hasStructured = array_key_exists('home_on_field_red_minutes', $m)
+            || array_key_exists('away_on_field_red_minutes', $m)
+            || (isset($m['disciplinary_events']) && is_array($m['disciplinary_events']));
+        if ($hasStructured) {
+            if (!array_key_exists('home_on_field_red_minutes', $m) && isset($m['disciplinary_events'])) {
+                $copy = $m;
+                self::syncCollectiveCounters($copy);
+                return [
+                    'home' => array_values(array_map('intval', $copy['home_on_field_red_minutes'] ?? [])),
+                    'away' => array_values(array_map('intval', $copy['away_on_field_red_minutes'] ?? [])),
+                ];
+            }
+            return [
+                'home' => array_values(array_map('intval', $m['home_on_field_red_minutes'] ?? [])),
+                'away' => array_values(array_map('intval', $m['away_on_field_red_minutes'] ?? [])),
+            ];
+        }
+
+        // Retrocompatibilidade com saves legados (team_reduced + red_card_minute)
+        $out = ['home' => [], 'away' => []];
+        if (!empty($m['team_reduced']) && $protagonistClub !== null && $protagonistClub !== '') {
+            $ownSide = (($m['home'] ?? '') === $protagonistClub) ? 'home' : 'away';
+            $out[$ownSide][] = max(0, (int)($m['red_card_minute'] ?? 0));
+        }
+        return $out;
+    }
+
+    /**
+     * Consolida os contadores coletivos no encerramento da partida sem sobrescrever eventos já registrados.
+     * Idempotente via collective_cards_finalized.
+     */
+    public static function finalizeOfficialCounters(array $g, array &$m): void {
+        if (!empty($m['collective_cards_finalized'])) {
+            return;
+        }
+        if (isset($m['disciplinary_events']) && is_array($m['disciplinary_events'])) {
+            self::syncCollectiveCounters($m);
+            $m['collective_cards_finalized'] = true;
+            return;
+        }
+        // Fallback para partidas sem disciplinary_events (ex.: encerramento sintético/legado)
+        if (!empty($g['official'])) {
+            $side = self::protagonistSide($g, $m);
+            $stPlayed = $m['stats'] ?? [];
+            $playerYellows = array_key_exists('yellow_cards', $stPlayed)
+                ? (int)$stPlayed['yellow_cards']
+                : (int)($stPlayed['cards'] ?? 0);
+            $playerRed = MatchParticipation::isSentOff($m) ? 1 : 0;
+            $m['home_yellow'] = (int)($m['home_yellow'] ?? 0);
+            $m['away_yellow'] = (int)($m['away_yellow'] ?? 0);
+            $m['home_red'] = (int)($m['home_red'] ?? 0);
+            $m['away_red'] = (int)($m['away_red'] ?? 0);
+            $m[$side . '_yellow'] = max($m[$side . '_yellow'], $playerYellows);
+            $m[$side . '_red'] = max($m[$side . '_red'], $playerRed);
+            $m['collective_cards_finalized'] = true;
+        }
+    }
+
+    /**
+     * Ponto central de avaliação disciplinar de uma decisão do protagonista em campo.
+     * Garante no máximo uma consequência disciplinar por decisão (elimina sobreposição de gatilhos).
+     * Não converte falhas técnicas puras (passe/chute/drible) em cartões.
+     *
+     * @param array<string,mixed> $ctx
+     * @return array{card:?string,text:string,late_tackle_note:bool,sound_event_id?:string,event_id?:string}
+     */
+    public static function evaluateDecision(array &$g, array &$m, array $ctx): array {
+        $empty = ['card' => null, 'text' => '', 'late_tackle_note' => false];
+        if (MatchParticipation::resolveExit($m)['status'] !== 'none') {
+            return $empty;
+        }
+
+        $sid = (int)($ctx['sid'] ?? 0);
+        $choice = (int)($ctx['choice'] ?? -1);
+        $option = is_array($ctx['option'] ?? null) ? $ctx['option'] : [];
+        $type = (string)($ctx['type'] ?? 'social');
+        $onBall = !empty($ctx['on_ball']);
+        $roll = is_array($ctx['roll'] ?? null) ? $ctx['roll'] : ['success' => true, 'class' => 'normal', 'roll' => 50];
+        $minute = (int)($m['minute'] ?? 0);
+        $seq = (int)($ctx['decision_seq'] ?? (count($m['disciplinary_events'] ?? []) + count($m['log'] ?? [])));
+        $occKey = (string)($ctx['occurrence_key'] ?? "decision:{$minute}:{$sid}:{$choice}:{$seq}");
+        $riscoCartao = (int)($g['states']['risco_cartao'] ?? 0);
+        $energia = (int)($g['states']['energia'] ?? 80);
+        $foco = (int)($g['states']['foco'] ?? 50);
+
+        // 1. Falha grave em desarme com disputa de bola -> falta, amarelo ou vermelho direto (entrada violenta)
+        if (!$roll['success'] && ($roll['class'] ?? '') === 'falha_grave' && $onBall && $type === 'desarme') {
+            $rollVal = (int)($roll['roll'] ?? 85);
+            $severeThreshold = 96;
+            if ($riscoCartao >= 55 || ($energia < 30 && $foco < 30)) {
+                $severeThreshold = 92;
+            }
+            $redProb = ($rollVal >= $severeThreshold) ? ($riscoCartao >= 55 ? 25 : 18) : 0;
+            if ($redProb > 0 && random_int(1, 100) <= $redProb) {
+                $res = self::recordFoul($g, $m, 'violent_conduct', true, $occKey);
+                return $res + ['late_tackle_note' => true];
+            }
+            $yellowChance = min(45, 30 + intdiv($riscoCartao, 10));
+            if (random_int(1, 100) <= $yellowChance) {
+                $res = self::recordFoul($g, $m, 'late_tackle', false, $occKey);
+                return $res + ['late_tackle_note' => true];
+            }
+            $res = self::recordFoul($g, $m, 'tactical', false, $occKey);
+            return $res + ['late_tackle_note' => true];
+        }
+
+        // 2. Simulação malsucedida (situação 7, alternativa 3)
+        if ($sid === 7 && $choice === 3 && !$roll['success']) {
+            if (($roll['class'] ?? '') === 'falha_grave' || random_int(1, 100) <= 25) {
+                $res = self::recordFoul($g, $m, 'simulation', false, $occKey);
+                return $res + ['late_tackle_note' => false];
+            }
+            return $empty;
+        }
+
+        // 3. Confronto / reclamação em situação específica (situação 8, alternativas 0 e 2)
+        if ($sid === 8 && in_array($choice, [0, 2], true)) {
+            if ($choice === 0) {
+                $redChance = $riscoCartao >= 40 ? 20 : 12;
+                $r = random_int(1, 100);
+                if ($r <= $redChance) {
+                    $res = self::recordFoul($g, $m, 'violent_conduct', true, $occKey);
+                    return $res + ['late_tackle_note' => false];
+                }
+                if ($r <= 65) {
+                    $res = self::recordFoul($g, $m, 'dissent', false, $occKey);
+                    return $res + ['late_tackle_note' => false];
+                }
+                $res = self::recordFoul($g, $m, 'minor', false, $occKey);
+                return ['card' => null, 'text' => '', 'late_tackle_note' => false, 'event_id' => $res['event_id'] ?? ''];
+            }
+            if (random_int(1, 100) <= 65) {
+                $res = self::recordFoul($g, $m, 'dissent', false, $occKey);
+                return $res + ['late_tackle_note' => false];
+            }
+            $res = self::recordFoul($g, $m, 'minor', false, $occKey);
+            return ['card' => null, 'text' => '', 'late_tackle_note' => false, 'event_id' => $res['event_id'] ?? ''];
+        }
+
+        // 4. Alternativa explicitamente marcada com card_risk (comportamental)
+        if (!empty($option['card_risk'])) {
+            $cardRisk = (int)$option['card_risk'];
+            $chance = min(50, $cardRisk + intdiv($riscoCartao, 5));
+            if (random_int(1, 100) <= $chance) {
+                if ($cardRisk >= 20 && $riscoCartao >= 50 && random_int(1, 100) <= 15) {
+                    $res = self::recordFoul($g, $m, 'violent_conduct', true, $occKey);
+                    return $res + ['late_tackle_note' => false];
+                }
+                $res = self::recordFoul($g, $m, 'argument', false, $occKey);
+                return $res + ['late_tackle_note' => false];
+            }
+        }
+
+        return $empty;
+    }
+
+    /**
+     * Produtor mínimo e idempotente de acontecimentos disciplinares coletivos (companheiros e adversários)
+     * por avanço de segmento esportivo ($span > 0).
+     * Referência documental inicial: Competition::simulate() (~2,5 amarelos e 1/11 ≈ 9,09% vermelho por equipe em 90').
+     */
+    public static function simulateSegmentCollectiveDiscipline(array &$g, array &$m, int $from, int $to): void {
+        $span = max(0, $to - $from);
+        if ($span <= 0 || ($m['status'] ?? '') === 'finalizada') {
+            return;
+        }
+        $windowKey = $from . '-' . $to;
+        $m['evaluated_collective_discipline'] = is_array($m['evaluated_collective_discipline'] ?? null)
+            ? $m['evaluated_collective_discipline']
+            : [];
+        if (in_array($windowKey, $m['evaluated_collective_discipline'], true)) {
+            return;
+        }
+        $m['evaluated_collective_discipline'][] = $windowKey;
+
+        // Garante inicialização da estrutura canônica na partida ativa
+        if (!isset($m['disciplinary_events']) || !is_array($m['disciplinary_events'])) {
+            $m['disciplinary_events'] = [];
+        }
+
+        $ownSide = self::protagonistSide($g, $m);
+        foreach (['home', 'away'] as $side) {
+            $actor = ($side === $ownSide) ? 'teammate' : 'opponent';
+            $teamName = (string)($m[$side] ?? ($side === 'home' ? 'Mandante' : 'Visitante'));
+
+            // Amarelo coletivo proporcional ao segmento (referência: ~2,2/90 para companheiros; ~2,5/90 para adversários)
+            $yellowRate = ($actor === 'teammate' ? 2.2 : 2.5) * ($span / 90.0);
+            $yellowProbPct = (int)round(min(0.95, $yellowRate) * 1000);
+            if (random_int(1, 1000) <= $yellowProbPct) {
+                $evMinute = random_int($from + 1, $to);
+                self::recordTeamEvent($m, $side, $actor, $evMinute, 'yellow', 'team_foul', "seg:{$windowKey}:{$side}:y1", true);
+            }
+
+            // Vermelho coletivo proporcional ao segmento (referência Competition::simulate(): 1/11 por 90')
+            $redProbPerMille = (int)round((1.0 / 11.0) * ($span / 90.0) * 1000.0);
+            if ($redProbPerMille > 0 && random_int(1, 1000) <= $redProbPerMille) {
+                $evMinute = random_int($from + 1, $to);
+                $cardType = (random_int(1, 100) <= 60) ? 'second_yellow' : 'direct_red';
+                $recorded = self::recordTeamEvent($m, $side, $actor, $evMinute, $cardType, 'team_expulsion', "seg:{$windowKey}:{$side}:r1", true);
+                if ($recorded['recorded']) {
+                    $desc = $cardType === 'second_yellow'
+                        ? "Expulsão! Um jogador de {$teamName} recebe o segundo cartão amarelo e vai para o chuveiro."
+                        : "Cartão vermelho direto! Um jogador de {$teamName} é expulso da partida.";
+                    $m['log'][] = ['minute' => $evMinute, 'text' => $desc, 'source' => 'collective_discipline'];
+                }
+            }
+        }
+        self::syncCollectiveCounters($m);
+    }
+
+    /**
+     * Registra um evento disciplinar coletivo (companheiro ou adversário) sem atribuir ao protagonista.
+     *
+     * @return array{recorded:bool,event:array<string,mixed>}
+     */
+    public static function recordTeamEvent(
+        array &$m,
+        string $side,
+        string $actor,
+        int $minute,
+        string $card,
+        string $infractionType = 'team_foul',
+        ?string $occurrenceKey = null,
+        bool $onField = true
+    ): array {
+        $side = ($side === 'away') ? 'away' : 'home';
+        $actor = in_array($actor, ['teammate', 'opponent'], true) ? $actor : 'opponent';
+        $seq = count($m['disciplinary_events'] ?? []) + 1;
+        $occ = $occurrenceKey ?? "team:{$side}:{$minute}:{$card}:{$seq}";
+        $event = [
+            'id' => "ev:{$side}:{$actor}:{$minute}:{$occ}",
+            'occurrence_key' => $occ,
+            'minute' => max(0, $minute),
+            'side' => $side,
+            'actor' => $actor,
+            'source' => 'collective_segment',
+            'infraction_type' => $infractionType,
+            'card' => $card,
+            'expulsion_subtype' => in_array($card, ['second_yellow', 'direct_red'], true) ? $card : null,
+            'participation_state' => null,
+            'on_field' => $onField,
+            'is_foul' => true,
+        ];
+        return self::appendEvent($m, $event);
+    }
+
+    /**
+     * Registra sanção disciplinar do protagonista quando está fora de campo (banco ou já substituído).
+     * Não gera minutos fictícios, não sobrescreve substituição anterior e não reduz a equipe em campo.
+     */
+    public static function recordOffFieldSanction(
+        array &$g,
+        array &$m,
+        string $context,
+        bool $severe = false,
+        ?string $occurrenceKey = null
+    ): array {
+        $state = (string)($m['participation_state'] ?? '');
+        if (!in_array($state, [MatchParticipation::STATE_ON_BENCH, MatchParticipation::STATE_SUBSTITUTED_OUT], true)) {
+            return ['card' => null, 'text' => ''];
+        }
+        $st = &$m['stats'];
+        $st['yellow_cards'] = (int)($st['yellow_cards'] ?? 0);
+        $st['red_cards'] = (int)($st['red_cards'] ?? 0);
+        $st['direct_red'] = (int)($st['direct_red'] ?? 0);
+        $st['second_yellow'] = (int)($st['second_yellow'] ?? 0);
+        if ($st['red_cards'] >= 1) {
+            return ['card' => null, 'text' => ''];
+        }
+
+        $minute = (int)($m['minute'] ?? 0);
+        $side = self::protagonistSide($g, $m);
+        $seq = count($m['disciplinary_events'] ?? []) + 1;
+        $occ = $occurrenceKey ?? "off_field:{$minute}:{$context}:{$seq}";
+        $eventId = "ev:{$side}:protagonist:{$minute}:{$occ}";
+
+        // Verifica idempotência antes de mutar contadores
+        foreach (($m['disciplinary_events'] ?? []) as $existing) {
+            if (is_array($existing) && (($existing['id'] ?? '') === $eventId || ($existing['occurrence_key'] ?? '') === $occ)) {
+                return ['card' => $existing['card'] ?? null, 'text' => '', 'event_id' => $eventId, 'duplicate' => true];
+            }
+        }
+
+        $card = null;
+        $expulsionSubtype = null;
+        $text = '';
+        $soundEventId = null;
+
+        if ($severe && $context === 'violent_conduct') {
+            $st['direct_red'] = 1;
+            $st['red_cards'] = 1;
+            $st['cards'] = $st['yellow_cards'] + 1;
+            $card = 'direct_red';
+            $expulsionSubtype = 'direct_red';
+            $text = "{$minute}' | Cartão vermelho direto fora de campo! Você foi expulso pela arbitragem.";
+            $soundEventId = Game::emitSoundEvent($m, $g, 'CARD_RED', $minute);
+        } elseif ($st['yellow_cards'] === 0) {
+            $st['yellow_cards'] = 1;
+            $st['cards'] = 1;
+            $card = 'yellow';
+            $text = "{$minute}' | Cartão amarelo fora de campo! Você foi advertido pela arbitragem.";
+            $soundEventId = Game::emitSoundEvent($m, $g, 'CARD_YELLOW', $minute);
+        } elseif ($st['yellow_cards'] === 1) {
+            $st['yellow_cards'] = 2;
+            $st['second_yellow'] = 1;
+            $st['red_cards'] = 1;
+            $st['cards'] = 2;
+            $card = 'second_yellow';
+            $expulsionSubtype = 'second_yellow';
+            $text = "{$minute}' | Segundo cartão amarelo fora de campo! Você foi expulso pela arbitragem.";
+            $soundEventId = Game::emitSoundEvent($m, $g, 'CARD_RED', $minute);
+        }
+
+        if ($expulsionSubtype !== null) {
+            if ($state === MatchParticipation::STATE_ON_BENCH) {
+                MatchParticipation::recordExit($m, $g, $minute, 'sent_off');
+            } else {
+                // Após substituição: preserva saída e minuto originais; registra sanção disciplinar separadamente
+                $m['off_field_expulsion'] = [
+                    'minute' => $minute,
+                    'subtype' => $expulsionSubtype,
+                    'from_state' => $state,
+                    'context' => $context,
+                ];
+                $m['expulsion_on_field'] = false;
+                if (!isset($m['team_reduced'])) {
+                    $m['team_reduced'] = false;
+                }
+            }
+        }
+
+        self::appendEvent($m, [
+            'id' => $eventId,
+            'occurrence_key' => $occ,
+            'minute' => $minute,
+            'side' => $side,
+            'actor' => 'protagonist',
+            'source' => 'engine',
+            'infraction_type' => $context,
+            'card' => $card,
+            'expulsion_subtype' => $expulsionSubtype,
+            'participation_state' => $state,
+            'on_field' => false,
+            'is_foul' => false,
+        ]);
+
+        $res = ['card' => $card, 'text' => $text, 'event_id' => $eventId];
+        if ($soundEventId !== null) {
+            $res['sound_event_id'] = $soundEventId;
+        }
+        return $res;
+    }
+
+    /**
+     * Aplica falta/infração e avalia cartão no protagonista com distinção entre falta física e infração comportamental.
+     * Suporta chave de ocorrência opcional para idempotência estrita.
+     */
+    public static function recordFoul(array &$g, array &$m, string $context, bool $severe = false, ?string $occurrenceKey = null): array {
         if (MatchParticipation::resolveExit($m)['status'] !== 'none') {
             return ['card' => null, 'text' => ''];
         }
 
-        $st = &$m['stats'];
-        $st['yellow_cards'] = $st['yellow_cards'] ?? 0;
-        $st['red_cards'] = $st['red_cards'] ?? 0;
-        $st['direct_red'] = $st['direct_red'] ?? 0;
-        $st['second_yellow'] = $st['second_yellow'] ?? 0;
+        $minute = (int)($m['minute'] ?? 0);
+        $side = self::protagonistSide($g, $m);
+        $seq = count($m['disciplinary_events'] ?? []) + 1;
+        $occ = $occurrenceKey ?? "direct:{$minute}:{$context}:{$seq}";
+        $eventId = "ev:{$side}:protagonist:{$minute}:{$occ}";
 
+        // Idempotência por chave de ocorrência explícita
+        if ($occurrenceKey !== null && $occurrenceKey !== '') {
+            foreach (($m['disciplinary_events'] ?? []) as $existing) {
+                if (is_array($existing) && (($existing['id'] ?? '') === $eventId || ($existing['occurrence_key'] ?? '') === $occ)) {
+                    return ['card' => $existing['card'] ?? null, 'text' => '', 'event_id' => $eventId, 'duplicate' => true];
+                }
+            }
+        }
+
+        $st = &$m['stats'];
+        $st['yellow_cards'] = (int)($st['yellow_cards'] ?? 0);
+        $st['red_cards'] = (int)($st['red_cards'] ?? 0);
+        $st['direct_red'] = (int)($st['direct_red'] ?? 0);
+        $st['second_yellow'] = (int)($st['second_yellow'] ?? 0);
+
+        $isFoul = !in_array($context, self::BEHAVIORAL_CONTEXTS, true);
+        // Preserva contrato homologado F04-R1 (D3): recordFoul contabiliza exatamente 1 ocorrência em stats['fouls'],
+        // enquanto disciplinary_events distingue explicitamente falta física (is_foul=true) de infração comportamental (is_foul=false).
         $st['fouls'] = ($st['fouls'] ?? 0) + 1;
 
-        $minute = $m['minute'];
-        $result = ['card' => null, 'text' => ''];
+        $partState = (string)($m['participation_state'] ?? '');
+        $onField = MatchParticipation::isEffectivelyOnField($m);
+        $result = ['card' => null, 'text' => '', 'event_id' => $eventId];
 
         // Falta tática simples ou desarme sem cartão
         if ($context === 'tactical' || $context === 'minor') {
             $result['text'] = "{$minute}' | Falta marcada contra você.";
+            self::appendEvent($m, [
+                'id' => $eventId,
+                'occurrence_key' => $occ,
+                'minute' => $minute,
+                'side' => $side,
+                'actor' => 'protagonist',
+                'source' => 'engine',
+                'infraction_type' => $context,
+                'card' => null,
+                'expulsion_subtype' => null,
+                'participation_state' => $partState,
+                'on_field' => $onField,
+                'is_foul' => true,
+            ]);
             return $result;
         }
 
         if ($severe && $context === 'violent_conduct') {
-            // Cartão vermelho direto
+            // Cartão vermelho direto (preserva advertências anteriores sem contar como 2º amarelo)
             $st['direct_red'] = 1;
             $st['red_cards'] = 1;
             $st['cards'] = $st['yellow_cards'] + 1;
-            MatchParticipation::recordExit($m, $g, (int)$minute, 'sent_off');
+            MatchParticipation::recordExit($m, $g, $minute, 'sent_off');
             $result['card'] = 'direct_red';
             $result['text'] = "{$minute}' | Cartão vermelho direto! Você foi expulso da partida.";
-            $result['sound_event_id'] = Game::emitSoundEvent($m, $g, 'CARD_RED', (int)$minute);
+            $result['sound_event_id'] = Game::emitSoundEvent($m, $g, 'CARD_RED', $minute);
+            self::appendEvent($m, [
+                'id' => $eventId,
+                'occurrence_key' => $occ,
+                'minute' => $minute,
+                'side' => $side,
+                'actor' => 'protagonist',
+                'source' => 'engine',
+                'infraction_type' => $context,
+                'card' => 'direct_red',
+                'expulsion_subtype' => 'direct_red',
+                'participation_state' => $partState,
+                'on_field' => $onField,
+                'is_foul' => $isFoul,
+            ]);
             return $result;
         }
 
@@ -74,7 +570,21 @@ final class MatchDiscipline {
             $st['cards'] = 1;
             $result['card'] = 'yellow';
             $result['text'] = "{$minute}' | Cartão amarelo! Você foi advertido pela arbitragem.";
-            $result['sound_event_id'] = Game::emitSoundEvent($m, $g, 'CARD_YELLOW', (int)$minute);
+            $result['sound_event_id'] = Game::emitSoundEvent($m, $g, 'CARD_YELLOW', $minute);
+            self::appendEvent($m, [
+                'id' => $eventId,
+                'occurrence_key' => $occ,
+                'minute' => $minute,
+                'side' => $side,
+                'actor' => 'protagonist',
+                'source' => 'engine',
+                'infraction_type' => $context,
+                'card' => 'yellow',
+                'expulsion_subtype' => null,
+                'participation_state' => $partState,
+                'on_field' => $onField,
+                'is_foul' => $isFoul,
+            ]);
             return $result;
         }
 
@@ -84,10 +594,24 @@ final class MatchDiscipline {
             $st['second_yellow'] = 1;
             $st['red_cards'] = 1;
             $st['cards'] = 2;
-            MatchParticipation::recordExit($m, $g, (int)$minute, 'sent_off');
+            MatchParticipation::recordExit($m, $g, $minute, 'sent_off');
             $result['card'] = 'second_yellow';
             $result['text'] = "{$minute}' | Segundo cartão amarelo! Você está expulso da partida.";
-            $result['sound_event_id'] = Game::emitSoundEvent($m, $g, 'CARD_RED', (int)$minute);
+            $result['sound_event_id'] = Game::emitSoundEvent($m, $g, 'CARD_RED', $minute);
+            self::appendEvent($m, [
+                'id' => $eventId,
+                'occurrence_key' => $occ,
+                'minute' => $minute,
+                'side' => $side,
+                'actor' => 'protagonist',
+                'source' => 'engine',
+                'infraction_type' => $context,
+                'card' => 'second_yellow',
+                'expulsion_subtype' => 'second_yellow',
+                'participation_state' => $partState,
+                'on_field' => $onField,
+                'is_foul' => $isFoul,
+            ]);
             return $result;
         }
 

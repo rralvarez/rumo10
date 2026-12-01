@@ -36,18 +36,45 @@ final class MatchBalance {
   $mean=$m['expected_goals'][$side];$own=$m['home']===$club?'hg':'ag';$span=$to-$from;
   if(($m['balance_version']??0)===2){if($side===$own){$active=max(0,min($to,$m['exit'])-max($from,$m['entry']));$span-=$active*$m['player_attack_share'];}return $mean*max(0,$span)/90;}
   $expected=$mean*max(0,$span)/90;
-  // Inferioridade numérica após expulsão do protagonista (partição temporal exata)
-  if(!empty($m['team_reduced'])) {
-   $redMinute = (int)($m['red_card_minute'] ?? 0);
-   if ($from >= $redMinute) {
-    if($side===$own) { $expected *= 0.75; } else { $expected *= 1.20; }
-   } elseif ($to > $redMinute) {
-    $spanNormal = max(0, $redMinute - $from);
-    $spanReduced = max(0, $to - $redMinute);
-    $expNormal = $mean * $spanNormal / 90;
-    $expReduced = $mean * $spanReduced / 90;
-    if($side===$own) { $expReduced *= 0.75; } else { $expReduced *= 1.20; }
-    $expected = $expNormal + $expReduced;
+  // Inferioridade numérica após expulsões em campo de qualquer equipe (partição temporal exata)
+  if($span>0 && class_exists('MatchDiscipline')) {
+   $reds = MatchDiscipline::onFieldRedMinutes($m, $club);
+   $sideKey = ($side === 'hg') ? 'home' : 'away';
+   $oppKey = ($sideKey === 'home') ? 'away' : 'home';
+   $ownReds = $reds[$sideKey];
+   $oppReds = $reds[$oppKey];
+   if ($ownReds !== [] || $oppReds !== []) {
+    $cuts = [$from, $to];
+    foreach (array_merge($ownReds, $oppReds) as $rm) {
+     if ($rm > $from && $rm < $to) {
+      $cuts[] = $rm;
+     }
+    }
+    $cuts = array_values(array_unique($cuts));
+    sort($cuts);
+    $partitioned = 0.0;
+    for ($k = 0; $k < count($cuts) - 1; $k++) {
+     $a = $cuts[$k];
+     $b = $cuts[$k + 1];
+     $dt = max(0, $b - $a);
+     if ($dt === 0) {
+      continue;
+     }
+     $cOwn = 0;
+     foreach ($ownReds as $rm) { if ($rm <= $a) $cOwn++; }
+     $cOpp = 0;
+     foreach ($oppReds as $rm) { if ($rm <= $a) $cOpp++; }
+     $net = $cOwn - $cOpp;
+     $mult = match (true) {
+      $net >= 2 => 0.62,
+      $net === 1 => 0.75,
+      $net === -1 => 1.20,
+      $net <= -2 => 1.32,
+      default => 1.0,
+     };
+     $partitioned += ($mean * $dt / 90.0) * $mult;
+    }
+    $expected = $partitioned;
    }
   }
   if($side===$own){$pending=$m['pending_personal_expectation']??0;$discount=min($expected,$pending);$expected-=$discount;$m['pending_personal_expectation']=$pending-$discount;
