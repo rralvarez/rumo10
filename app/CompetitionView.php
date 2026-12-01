@@ -6,7 +6,7 @@ final class CompetitionView {
         foreach(['sp-segunda','sp-a4','sp-a3','sp-a2','sp-a1','br-d','br-c','br-b','br-a'] as $id) {
             $names=array_values(array_diff($catalog[$id]['teams'],$seen));if(!$names)continue;
             echo '<optgroup label="'.e($catalog[$id]['name']).'">';
-            foreach($names as $club)echo '<option value="'.e($club).'"'.($club==='São Caetano-SP'?' selected':'').'>'.e($club).'</option>';
+            foreach($names as $club)echo '<option value="'.e($club).'"'.($club==='São Caetano-SP'?' selected':'').'>'.e(ClubBadge::name($club)).'</option>';
             echo '</optgroup>';$seen=array_merge($seen,$names);
         }
     }
@@ -26,12 +26,12 @@ final class CompetitionView {
         echo '<h2>Classificação · '.e(Competition::label($g)).'</h2><p class="subtle">'.e(Competition::phaseLabel($g)).' · resultados da sua carreira</p>';
         if($t['ties']) {
             foreach($t['ties'] as $i=>$tie) {
-                echo '<article class="panel"><h3>'.e($tie['a'].' × '.$tie['b']).'</h3>';
+                echo '<article class="panel"><h3>'.e(ClubBadge::name($tie['a']).' × '.ClubBadge::name($tie['b'])).'</h3>';
                 foreach($t['matches'] as $m)if($m['phase']===$t['phase'] && ($m['tie']??null)===$i) {
                     echo '<p>'.e(ClubBadge::name($m['home'])).' <b>'.($m['status']==='finalizada'?e($m['hg'].' × '.$m['ag']):'×').'</b> '.e(ClubBadge::name($m['away'])).'</p>';
                     if(isset($m['penalties']))echo '<p>Nos pênaltis: '.e(implode(' × ',$m['penalties'])).'</p>';
                 }
-                if($tie['winner'])echo '<p>Classificado: <b>'.e($tie['winner']).'</b></p>';
+                if($tie['winner'])echo '<p>Classificado: <b>'.e(ClubBadge::name($tie['winner'])).'</b></p>';
                 echo '</article>';
             }
         } else {
@@ -45,7 +45,7 @@ final class CompetitionView {
                 if(!$own)echo '</details>';
             }
         }
-        if($t['done'])echo '<p class="panel">Campeão: <b>'.e($t['champion']).'</b></p>';
+        if($t['done'])echo '<p class="panel">Campeão: <b>'.e(ClubBadge::name($t['champion'])).'</b></p>';
         echo '<details class="panel"><summary>Calendário e resultados do meu clube</summary>';
         foreach($t['matches'] as $m)if(in_array($g['club'],[$m['home'],$m['away']],true))echo '<p><small>'.e($m['phase'].' · '.$m['round']).'</small><br>'.e(ClubBadge::name($m['home'])).' <b>'.($m['status']==='finalizada'?e($m['hg'].' × '.$m['ag']):'×').'</b> '.e(ClubBadge::name($m['away'])).'</p>';
         echo '</details>';
@@ -54,7 +54,7 @@ final class CompetitionView {
     public static function resultText(array $r,string $club): string {
         $s=$r['name'].': ';
         if($r['champion']===$club)$s.='seu clube conquistou o título! ';
-        else $s.='campeão '.$r['champion'].'. ';
+        else $s.='campeão '.ClubBadge::name((string)$r['champion']).'. ';
         if($r['promoted'])$s.='Acesso conquistado.'.(!empty($r['access_pending'])?' A divisão seguinte deste estado ainda não está disponível no protótipo.':'');
         elseif($r['relegated'])$s.=!empty($r['relegation_pending'])?'Seu clube terminou na zona de rebaixamento. A terceira divisão ainda não está disponível; permanecer no clube repete a divisão cadastrada.':'Seu clube foi rebaixado.';
         else $s.='Seu clube terminou em '.$r['position'].'º '.(!empty($r['group'])?'no grupo '.$r['group']:'na primeira fase').'.';
@@ -178,7 +178,7 @@ final class CompetitionView {
         if ($hasResult && !empty($r['titles'])) {
             echo '<details class="panel"><summary>Campeões dos torneios</summary>';
             foreach ($r['titles'] as $title => $championName) {
-                echo '<p>' . e($title) . ': <b>' . e($championName) . '</b></p>';
+                echo '<p>' . e($title) . ': <b>' . e(ClubBadge::name((string)$championName)) . '</b></p>';
             }
             echo '</details>';
         }

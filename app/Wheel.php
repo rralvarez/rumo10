@@ -7,7 +7,8 @@ final class Wheel {
         foreach($items as $i=>$item) {
             if($item['peso']<=0) throw new InvalidArgumentException('Peso inválido.');
             $span=$item['peso']/$sum*360; $name=$item['club']??$item['nome'];
-            $out[]=['number'=>$i+1,'name'=>$name,'start'=>$angle,'span'=>$span,'mid'=>$angle+$span/2,'selected'=>$name===$selected,'better'=>isset($item['tier']) && $item['tier']>$baseTier];
+            $label=isset($item['club'])?ClubBadge::name((string)$item['club']):(string)$name;
+            $out[]=['number'=>$i+1,'name'=>$name,'label'=>$label,'start'=>$angle,'span'=>$span,'mid'=>$angle+$span/2,'selected'=>$name===$selected,'better'=>isset($item['tier']) && $item['tier']>$baseTier];
             $angle+=$span;
         }
         return $out;
@@ -25,7 +26,7 @@ final class Wheel {
             $a=deg2rad($s['start']-90); $b=deg2rad($s['start']+$s['span']-90); $mid=deg2rad($s['mid']-90);
             $d=$s['span']>=359.999?'M180 16 A164 164 0 1 1 180 344 A164 164 0 1 1 180 16 Z':sprintf('M180 180 L%.4f %.4f A164 164 0 %d 1 %.4f %.4f Z',180+164*cos($a),180+164*sin($a),$s['span']>180?1:0,180+164*cos($b),180+164*sin($b));
             $color=$s['better']?'#49683c':$palette[$i%count($palette)];
-            echo '<path d="'.e($d).'" fill="'.$color.'" stroke="#b2c9c3" stroke-opacity=".28" stroke-width="1.5"><title>'.e($s['name']).'</title></path>';
+            echo '<path d="'.e($d).'" fill="'.$color.'" stroke="#b2c9c3" stroke-opacity=".28" stroke-width="1.5"><title>'.e($s['label']).'</title></path>';
             echo '<text x="'.e(180+115*cos($mid)).'" y="'.e(180+115*sin($mid)).'" fill="#edf5ed" font-size="19" font-weight="700" text-anchor="middle" dominant-baseline="central">'.e(sprintf('%02d',$s['number'])).'</text>';
         }
         echo '<circle cx="180" cy="180" r="164" fill="url(#wheel-light)"/><circle cx="180" cy="180" r="161" fill="none" stroke="#ebf4de" stroke-opacity=".15"/></g></svg>';
@@ -33,9 +34,9 @@ final class Wheel {
         else echo '<div class="wheel-hub" aria-hidden="true"><strong>R10</strong><span>CARREIRA</span></div>';
         echo '</div></div>';
         if($interactive)echo '<p class="wheel-hint">Toque em <b>GIRAR</b>, no centro da roleta.</p>';
-        else echo '<div class="wheel-outcome" aria-live="polite"><small class="wheel-status">'.($winner?'RESULTADO CONFIRMADO':'SEU PRÓXIMO CAPÍTULO').'</small><h3 class="wheel-winner">'.e($winner?$winner['name']:'Pronto para girar').'</h3><button class="wheel-skip" type="button" hidden>Pular animação</button></div>';
+        else echo '<div class="wheel-outcome" aria-live="polite"><small class="wheel-status">'.($winner?'RESULTADO CONFIRMADO':'SEU PRÓXIMO CAPÍTULO').'</small><h3 class="wheel-winner">'.e($winner?$winner['label']:'Pronto para girar').'</h3><button class="wheel-skip" type="button" hidden>Pular animação</button></div>';
         echo '<details class="wheel-candidates"><summary>Ver opções da roleta</summary><ol class="wheel-legend">';
-        foreach($segments as $s) echo '<li class="'.($s['selected']?'wheel-winning-item':'').'"><span>'.e(sprintf('%02d',$s['number'])).'</span><b>'.e($s['name']).'</b></li>';
+        foreach($segments as $s) echo '<li class="'.($s['selected']?'wheel-winning-item':'').'"><span>'.e(sprintf('%02d',$s['number'])).'</span><b>'.e($s['label']).'</b></li>';
         echo '</ol></details></section>';
     }
 }
