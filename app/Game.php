@@ -785,7 +785,8 @@ final class Game {
         }
     }
     public static function summary(array $g): array {
-        return CareerStats::aggregateMatches(Competition::playerMatches($g), (string)($g['club'] ?? ''));
+        $season = isset($g['season']) && is_numeric($g['season']) ? (int)$g['season'] : null;
+        return CareerStats::aggregateMatches(Competition::playerMatches($g), (string)($g['club'] ?? ''), $season);
     }
 
     private static function goalConfidenceDelta(array $g, int $matchGoalsAfter = 1): int {

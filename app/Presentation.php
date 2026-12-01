@@ -472,8 +472,8 @@ final class Presentation {
         if($m['status']==='finalizada' && in_array($g['position'],['zagueiro','lateral','volante'],true))$metrics+=['tackles'=>'Desarmes','fouls'=>'Faltas'];
         foreach($metrics as $k=>$label) echo '<div><strong data-stat="'.$k.'">'.e($s[$k] ?? 0).'</strong><span>'.e($label).'</span></div>';
         if($m['status']==='finalizada' && !empty($ms['has_discipline_detail'])) {
-            echo '<div><strong data-stat="yellow_cards">'.e($ms['yellow_cards']).'</strong><span>Amarelos</span></div>';
-            echo '<div><strong data-stat="red_cards">'.e($ms['red_cards']).'</strong><span>Expulsões</span></div>';
+            echo '<div><strong data-stat="yellow_cards">'.e($ms['yellow_cards']===null?'—':$ms['yellow_cards']).'</strong><span>Amarelos</span></div>';
+            echo '<div><strong data-stat="red_cards">'.e($ms['red_cards']===null?'—':$ms['red_cards']).'</strong><span>Expulsões</span></div>';
         }
         $subParts=[$g['name']];
         if($m['status']==='finalizada') {
@@ -500,7 +500,9 @@ final class Presentation {
         if(!empty($g['official']))$rows=array_reverse($rows);
         else usort($rows,fn($a,$b)=>$b['round']<=>$a['round']);
         $summary=Game::summary($g);
-        $compSummary=CareerStats::aggregateMatches($g['matches'] ?? [], (string)($g['club'] ?? ''));
+        $seasonNum=isset($g['season']) && is_numeric($g['season']) ? (int)$g['season'] : null;
+        $compSummary=CareerStats::aggregateMatches($g['matches'] ?? [], (string)($g['club'] ?? ''), $seasonNum);
+        $fmtNull=static fn($v):string => $v===null ? '—' : (string)$v;
 
         echo '<section class="panel goal-history">';
         echo '<p class="tag">TEMPORADA '.e($g['season']).' · '.e(Competition::label($g)).' · '.e(Competition::phaseLabel($g)).'</p>';
@@ -512,9 +514,11 @@ final class Presentation {
         echo '<div><strong data-stat="competition-assists">'.e($compSummary['assists']).'</strong><span>Assistências</span></div>';
         echo '<div><strong data-stat="competition-matches">'.e($compSummary['games']).'</strong><span>Partidas jogadas</span></div>';
         echo '<div><strong data-stat="competition-minutes">'.e($compSummary['minutes']).'′</strong><span>Minutos</span></div>';
-        echo '<div><strong data-stat="competition-starts">'.e($compSummary['starts']).'</strong><span>Titular</span></div>';
-        echo '<div><strong data-stat="competition-yellow">'.e($compSummary['yellow_cards']).'</strong><span>Amarelos</span></div>';
-        echo '<div><strong data-stat="competition-red">'.e($compSummary['red_cards']).'</strong><span>Expulsões</span></div>';
+        echo '<div><strong data-stat="competition-starts">'.e($fmtNull($compSummary['starts'])).'</strong><span>Titular</span></div>';
+        echo '<div><strong data-stat="competition-sub-in">'.e($fmtNull($compSummary['sub_in'])).'</strong><span>Do banco</span></div>';
+        echo '<div><strong data-stat="competition-unused-bench">'.e($fmtNull($compSummary['unused_bench'])).'</strong><span>Banco s/ entrar</span></div>';
+        echo '<div><strong data-stat="competition-yellow">'.e($fmtNull($compSummary['yellow_cards'])).'</strong><span>Amarelos</span></div>';
+        echo '<div><strong data-stat="competition-red">'.e($fmtNull($compSummary['red_cards'])).'</strong><span>Expulsões</span></div>';
         echo '</div></div>';
         echo '<div class="history-stat-group">';
         echo '<h3 class="history-stat-title">Temporada '.e($g['season']).' (Total acumulado)</h3>';
@@ -523,9 +527,11 @@ final class Presentation {
         echo '<div><strong data-stat="season-assists">'.e($summary['assists']).'</strong><span>Assistências</span></div>';
         echo '<div><strong data-stat="season-matches">'.e($summary['games']).'</strong><span>Jogos em campo</span></div>';
         echo '<div><strong data-stat="season-minutes">'.e($summary['minutes']).'′</strong><span>Minutos</span></div>';
-        echo '<div><strong data-stat="season-starts">'.e($summary['starts']).'</strong><span>Titular</span></div>';
-        echo '<div><strong data-stat="season-yellow">'.e($summary['yellow_cards']).'</strong><span>Amarelos</span></div>';
-        echo '<div><strong data-stat="season-red">'.e($summary['red_cards']).'</strong><span>Expulsões</span></div>';
+        echo '<div><strong data-stat="season-starts">'.e($fmtNull($summary['starts'])).'</strong><span>Titular</span></div>';
+        echo '<div><strong data-stat="season-sub-in">'.e($fmtNull($summary['sub_in'])).'</strong><span>Do banco</span></div>';
+        echo '<div><strong data-stat="season-unused-bench">'.e($fmtNull($summary['unused_bench'])).'</strong><span>Banco s/ entrar</span></div>';
+        echo '<div><strong data-stat="season-yellow">'.e($fmtNull($summary['yellow_cards'])).'</strong><span>Amarelos</span></div>';
+        echo '<div><strong data-stat="season-red">'.e($fmtNull($summary['red_cards'])).'</strong><span>Expulsões</span></div>';
         echo '</div></div>';
         if(!$rows) echo '<p class="subtle">Seu histórico aparecerá após a primeira partida.</p>';
         else {
@@ -579,11 +585,13 @@ final class Presentation {
         echo '<div class="recap-stat-card"><strong data-stat="recap-assists">' . $assists . '</strong><span>' . ($assists === 1 ? 'Assistência' : 'Assistências') . '</span></div>';
         echo '<div class="recap-stat-card"><strong data-stat="recap-rating">' . $ratingFormatted . '</strong><span>Nota média</span></div>';
         echo '<div class="recap-stat-card"><strong data-stat="recap-minutes">' . $minutes . '′</strong><span>Minutos</span></div>';
-        if (isset($summary['starts'])) {
-            echo '<div class="recap-stat-card"><strong data-stat="recap-starts">' . (int)$summary['starts'] . '</strong><span>Titular</span></div>';
-            echo '<div class="recap-stat-card"><strong data-stat="recap-sub-in">' . (int)($summary['sub_in'] ?? 0) . '</strong><span>Do banco</span></div>';
-            echo '<div class="recap-stat-card"><strong data-stat="recap-yellow">' . (int)($summary['yellow_cards'] ?? 0) . '</strong><span>Amarelos</span></div>';
-            echo '<div class="recap-stat-card"><strong data-stat="recap-red">' . (int)($summary['red_cards'] ?? 0) . '</strong><span>Expulsões</span></div>';
+        if (array_key_exists('starts', $summary)) {
+            $fmtRec = static fn($v): string => $v === null ? '—' : (string)$v;
+            echo '<div class="recap-stat-card"><strong data-stat="recap-starts">' . e($fmtRec($summary['starts'])) . '</strong><span>Titular</span></div>';
+            echo '<div class="recap-stat-card"><strong data-stat="recap-sub-in">' . e($fmtRec($summary['sub_in'] ?? null)) . '</strong><span>Do banco</span></div>';
+            echo '<div class="recap-stat-card"><strong data-stat="recap-unused-bench">' . e($fmtRec($summary['unused_bench'] ?? null)) . '</strong><span>Banco s/ entrar</span></div>';
+            echo '<div class="recap-stat-card"><strong data-stat="recap-yellow">' . e($fmtRec($summary['yellow_cards'] ?? null)) . '</strong><span>Amarelos</span></div>';
+            echo '<div class="recap-stat-card"><strong data-stat="recap-red">' . e($fmtRec($summary['red_cards'] ?? null)) . '</strong><span>Expulsões</span></div>';
         }
         if ($isDefensive || $tackles > 0) {
             echo '<div class="recap-stat-card"><strong data-stat="recap-tackles">' . $tackles . '</strong><span>' . ($tackles === 1 ? 'Desarme' : 'Desarmes') . '</span></div>';

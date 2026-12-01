@@ -110,16 +110,20 @@ final class CompetitionView {
         echo '</div>';
 
         // 2b. Resumo individual na competição encerrada
-        $compStats = CareerStats::aggregateMatches($g['matches'] ?? [], $userClub);
+        $compSeason = isset($g['season']) && is_numeric($g['season']) ? (int)$g['season'] : null;
+        $compStats = CareerStats::aggregateMatches($g['matches'] ?? [], $userClub, $compSeason);
         if ($compStats['team_matches'] > 0) {
+            $fmtC = static fn($v): string => $v === null ? '—' : (string)$v;
             echo '<div class="stat-strip" aria-label="Seu desempenho na competição">';
             echo '<div><strong data-stat="comp-recap-games">' . e($compStats['games']) . '</strong><span>Jogos</span></div>';
-            echo '<div><strong data-stat="comp-recap-starts">' . e($compStats['starts']) . '</strong><span>Titular</span></div>';
+            echo '<div><strong data-stat="comp-recap-starts">' . e($fmtC($compStats['starts'])) . '</strong><span>Titular</span></div>';
+            echo '<div><strong data-stat="comp-recap-sub-in">' . e($fmtC($compStats['sub_in'])) . '</strong><span>Do banco</span></div>';
+            echo '<div><strong data-stat="comp-recap-unused-bench">' . e($fmtC($compStats['unused_bench'])) . '</strong><span>Banco s/ entrar</span></div>';
             echo '<div><strong data-stat="comp-recap-minutes">' . e($compStats['minutes']) . '′</strong><span>Minutos</span></div>';
             echo '<div><strong data-stat="comp-recap-goals">' . e($compStats['goals']) . '</strong><span>Gols</span></div>';
             echo '<div><strong data-stat="comp-recap-assists">' . e($compStats['assists']) . '</strong><span>Assistências</span></div>';
-            echo '<div><strong data-stat="comp-recap-yellow">' . e($compStats['yellow_cards']) . '</strong><span>Amarelos</span></div>';
-            echo '<div><strong data-stat="comp-recap-red">' . e($compStats['red_cards']) . '</strong><span>Expulsões</span></div>';
+            echo '<div><strong data-stat="comp-recap-yellow">' . e($fmtC($compStats['yellow_cards'])) . '</strong><span>Amarelos</span></div>';
+            echo '<div><strong data-stat="comp-recap-red">' . e($fmtC($compStats['red_cards'])) . '</strong><span>Expulsões</span></div>';
             echo '</div>';
         }
 

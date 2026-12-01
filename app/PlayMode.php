@@ -54,10 +54,11 @@ final class PlayMode {
             if($g['stage']==='fim_semana') {
                 $m=$g['matches'][Game::currentIndex($g)];
                 $compId=(string)($m['competition']??($g['competition_id']??'legacy'));
-                $mWithComp=$m+['competition'=>$compId];
-                $part=CareerStats::matchSummary($mWithComp);
+                $mWithComp=$m+['competition'=>$compId,'season'=>(int)$season];
+                $part=CareerStats::matchSummary($mWithComp,$compId,(int)$season);
                 $played[]=[
                     'match_key'=>$part['match_key'],
+                    'season'=>(int)$season,
                     'competition_id'=>$compId,
                     'competition'=>Competition::label($g),
                     'phase'=>$m['phase']??null,
@@ -66,12 +67,18 @@ final class PlayMode {
                     'away'=>$m['away'],
                     'hg'=>$m['hg'],
                     'ag'=>$m['ag'],
-                    'lineup'=>$m['lineup']??null,
-                    'participation_state'=>$m['participation_state']??null,
-                    'entry'=>$m['entry']??null,
-                    'exit'=>$m['exit']??null,
-                    'entered_on_field'=>!empty($m['entered_on_field']),
+                    'lineup'=>$part['lineup'],
+                    'participation_state'=>$part['participation_state'],
+                    'role'=>$part['role'],
+                    'entry'=>$part['entry'],
+                    'exit'=>$part['exit'],
+                    'minutes'=>$part['minutes'],
+                    'entered_on_field'=>$part['played'],
                     'exit_reason'=>$part['exit_reason'],
+                    'yellow_cards'=>$part['yellow_cards'],
+                    'red_cards'=>$part['red_cards'],
+                    'second_yellow'=>$part['second_yellow'],
+                    'direct_red'=>$part['direct_red'],
                     'participation'=>$part,
                     'stats'=>$m['stats'],
                     'log'=>$m['log'],
@@ -371,7 +378,7 @@ final class PlayMode {
 
         // Resumo consolidado de participação e disciplina nas partidas simuladas (sem fabricar dados ausentes)
         $pStarts = 0; $pSubIn = 0; $pUnused = 0; $pNotSel = 0; $pSusp = 0; $pDetail = 0;
-        $pYellow = 0; $pRed = 0; $pDisc = 0;
+        $pYellow = 0; $pYellowCov = 0; $pRed = 0; $pRedCov = 0;
         foreach ($matches as $m) {
             $mp = is_array($m['participation'] ?? null) ? $m['participation'] : CareerStats::matchSummary($m);
             if (!empty($mp['has_participation_detail'])) {
@@ -385,24 +392,30 @@ final class PlayMode {
                     default => null,
                 };
             }
-            if (!empty($mp['has_discipline_detail'])) {
-                $pDisc++;
-                $pYellow += (int)($mp['yellow_cards'] ?? 0);
-                $pRed += (int)($mp['red_cards'] ?? 0);
+            if (array_key_exists('yellow_cards', $mp) && $mp['yellow_cards'] !== null) {
+                $pYellowCov++;
+                $pYellow += (int)$mp['yellow_cards'];
+            }
+            if (array_key_exists('red_cards', $mp) && $mp['red_cards'] !== null) {
+                $pRedCov++;
+                $pRed += (int)$mp['red_cards'];
             }
         }
-        if ($pDetail > 0 || $pDisc > 0) {
+        if ($pDetail > 0 || $pYellowCov > 0 || $pRedCov > 0) {
             $bits = [];
             if ($pDetail > 0) {
                 $bits[] = 'Titular: ' . $pStarts;
                 $bits[] = 'Reserva utilizado: ' . $pSubIn;
-                if ($pUnused > 0) $bits[] = 'Banco sem entrar: ' . $pUnused;
+                $bits[] = 'Banco sem entrar: ' . $pUnused;
                 if ($pNotSel > 0) $bits[] = 'Não relacionado: ' . $pNotSel;
                 if ($pSusp > 0) $bits[] = 'Suspenso: ' . $pSusp;
             }
-            if ($pDisc > 0) {
-                $bits[] = 'Amarelos: ' . $pYellow;
-                $bits[] = 'Expulsões: ' . $pRed;
+            if ($pYellowCov > 0 || $pRedCov > 0) {
+                $bits[] = 'Amarelos: ' . ($pYellowCov > 0 ? $pYellow : '—');
+                $bits[] = 'Expulsões: ' . ($pRedCov > 0 ? $pRed : '—');
+            }
+            if ($totalMatches > 0 && ($pDetail < $totalMatches || $pYellowCov < $totalMatches || $pRedCov < $totalMatches)) {
+                $bits[] = 'cobertura parcial';
             }
             echo '<p class="subtle">' . e(implode(' · ', $bits)) . '</p>';
         }
