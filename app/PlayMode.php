@@ -53,7 +53,31 @@ final class PlayMode {
             // Capture o jogo antes de afterWeekend mudar calendário/fase.
             if($g['stage']==='fim_semana') {
                 $m=$g['matches'][Game::currentIndex($g)];
-                $played[]=['round'=>$m['round']??null,'home'=>$m['home'],'away'=>$m['away'],'hg'=>$m['hg'],'ag'=>$m['ag'],'stats'=>$m['stats'],'log'=>$m['log'],'competition'=>Competition::label($g),'experience'=>$m['experience']??null,'resolved_penalties'=>$m['resolved_penalties']??[]];
+                $compId=(string)($m['competition']??($g['competition_id']??'legacy'));
+                $mWithComp=$m+['competition'=>$compId];
+                $part=CareerStats::matchSummary($mWithComp);
+                $played[]=[
+                    'match_key'=>$part['match_key'],
+                    'competition_id'=>$compId,
+                    'competition'=>Competition::label($g),
+                    'phase'=>$m['phase']??null,
+                    'round'=>$m['round']??null,
+                    'home'=>$m['home'],
+                    'away'=>$m['away'],
+                    'hg'=>$m['hg'],
+                    'ag'=>$m['ag'],
+                    'lineup'=>$m['lineup']??null,
+                    'participation_state'=>$m['participation_state']??null,
+                    'entry'=>$m['entry']??null,
+                    'exit'=>$m['exit']??null,
+                    'entered_on_field'=>!empty($m['entered_on_field']),
+                    'exit_reason'=>$part['exit_reason'],
+                    'participation'=>$part,
+                    'stats'=>$m['stats'],
+                    'log'=>$m['log'],
+                    'experience'=>$m['experience']??null,
+                    'resolved_penalties'=>$m['resolved_penalties']??[],
+                ];
             }
             $context=['stage'=>$g['stage'],'round'=>$g['round'],'competition'=>$g['competition_id']??'legacy','minute'=>$g['stage']==='partida'?$g['matches'][Game::currentIndex($g)]['minute']:null];
             $g=Game::command($g,$action,$input,true);
@@ -118,7 +142,23 @@ final class PlayMode {
         if($r['mode']==='rapido' && $last) {
             echo '<h2>'.e($last['home'].' '.$last['hg'].' × '.$last['ag'].' '.$last['away']).'</h2>';
             MatchExperience::render($last);
-            if(!$last['stats']['minutes'])echo '<p class="subtle">Você não entrou em campo nesta partida.</p>';
+            $lp = is_array($last['participation'] ?? null) ? $last['participation'] : CareerStats::matchSummary($last);
+            $metaParts = [];
+            $roleTxt = CareerStats::roleLabel($lp['role'] ?? null, $lp['entry'] ?? null);
+            if ($roleTxt !== '') $metaParts[] = $roleTxt;
+            if (!empty($lp['played']) && !empty($lp['exit_reason']) && $lp['exit_reason'] !== 'full_time') {
+                $exTxt = CareerStats::exitReasonLabel($lp['exit_reason']);
+                if ($exTxt !== '') $metaParts[] = $exTxt . (isset($lp['exit']) ? ' (' . $lp['exit'] . '′)' : '');
+            }
+            if (!empty($lp['has_discipline_detail'])) {
+                if (($lp['yellow_cards'] ?? 0) > 0) $metaParts[] = 'Amarelos: ' . $lp['yellow_cards'];
+                if (($lp['red_cards'] ?? 0) > 0) $metaParts[] = 'Expulso';
+            }
+            if ($metaParts) {
+                echo '<p class="subtle">' . e(implode(' · ', $metaParts)) . '</p>';
+            } elseif (!$last['stats']['minutes']) {
+                echo '<p class="subtle">Você não entrou em campo nesta partida.</p>';
+            }
         } else {
             echo '<h2>'.count($r['matches']).' jogos simulados</h2><p>Temporada '.$r['season'].' · '.e(self::PLANS[$r['plan']][0]).'</p>';
             self::renderSeasonSummary($r);
@@ -130,7 +170,15 @@ final class PlayMode {
         }
         echo '<details><summary>Ver jogos e destaques</summary>';
         foreach($r['matches'] as $m) {
-            echo '<p><b>'.e($m['home'].' '.$m['hg'].' × '.$m['ag'].' '.$m['away']).'</b><br><small>'.e($m['competition']).' · você: '.e($m['stats']['goals']).' gols, '.e($m['stats']['assists']).' assistências</small></p>';
+            $mp = is_array($m['participation'] ?? null) ? $m['participation'] : CareerStats::matchSummary($m);
+            $mLine = e($m['competition']).' · você: '.e($m['stats']['goals']).' gols, '.e($m['stats']['assists']).' assistências';
+            $mRole = CareerStats::roleLabel($mp['role'] ?? null, $mp['entry'] ?? null);
+            if ($mRole !== '') $mLine .= ' · ' . e($mRole);
+            if (!empty($mp['played'])) $mLine .= ' (' . e($mp['minutes']) . '′)';
+            if (!empty($mp['has_discipline_detail']) && (($mp['yellow_cards'] ?? 0) > 0 || ($mp['red_cards'] ?? 0) > 0)) {
+                $mLine .= ' · CA ' . e($mp['yellow_cards'] ?? 0) . ' / CV ' . e($mp['red_cards'] ?? 0);
+            }
+            echo '<p><b>'.e($m['home'].' '.$m['hg'].' × '.$m['ag'].' '.$m['away']).'</b><br><small>'.$mLine.'</small></p>';
             if($r['mode']==='expresso')MatchExperience::render($m);
             foreach($m['log'] as $l)if(str_contains($l['text'],'Gol do seu jogador!') || str_contains($l['text'],'assistência!'))echo '<p class="pace-highlight">'.e($l['minute']).'′ '.e($l['text']).'</p>';
         }
@@ -320,6 +368,44 @@ final class PlayMode {
         }
         echo '</div>';
         echo '</div>';
+
+        // Resumo consolidado de participação e disciplina nas partidas simuladas (sem fabricar dados ausentes)
+        $pStarts = 0; $pSubIn = 0; $pUnused = 0; $pNotSel = 0; $pSusp = 0; $pDetail = 0;
+        $pYellow = 0; $pRed = 0; $pDisc = 0;
+        foreach ($matches as $m) {
+            $mp = is_array($m['participation'] ?? null) ? $m['participation'] : CareerStats::matchSummary($m);
+            if (!empty($mp['has_participation_detail'])) {
+                $pDetail++;
+                match ($mp['role'] ?? null) {
+                    'starter' => $pStarts++,
+                    'sub_in' => $pSubIn++,
+                    'unused_bench' => $pUnused++,
+                    'not_selected' => $pNotSel++,
+                    'suspended' => $pSusp++,
+                    default => null,
+                };
+            }
+            if (!empty($mp['has_discipline_detail'])) {
+                $pDisc++;
+                $pYellow += (int)($mp['yellow_cards'] ?? 0);
+                $pRed += (int)($mp['red_cards'] ?? 0);
+            }
+        }
+        if ($pDetail > 0 || $pDisc > 0) {
+            $bits = [];
+            if ($pDetail > 0) {
+                $bits[] = 'Titular: ' . $pStarts;
+                $bits[] = 'Reserva utilizado: ' . $pSubIn;
+                if ($pUnused > 0) $bits[] = 'Banco sem entrar: ' . $pUnused;
+                if ($pNotSel > 0) $bits[] = 'Não relacionado: ' . $pNotSel;
+                if ($pSusp > 0) $bits[] = 'Suspenso: ' . $pSusp;
+            }
+            if ($pDisc > 0) {
+                $bits[] = 'Amarelos: ' . $pYellow;
+                $bits[] = 'Expulsões: ' . $pRed;
+            }
+            echo '<p class="subtle">' . e(implode(' · ', $bits)) . '</p>';
+        }
 
         echo '</section>';
     }

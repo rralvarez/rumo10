@@ -109,6 +109,20 @@ final class CompetitionView {
         }
         echo '</div>';
 
+        // 2b. Resumo individual na competição encerrada
+        $compStats = CareerStats::aggregateMatches($g['matches'] ?? [], $userClub);
+        if ($compStats['team_matches'] > 0) {
+            echo '<div class="stat-strip" aria-label="Seu desempenho na competição">';
+            echo '<div><strong data-stat="comp-recap-games">' . e($compStats['games']) . '</strong><span>Jogos</span></div>';
+            echo '<div><strong data-stat="comp-recap-starts">' . e($compStats['starts']) . '</strong><span>Titular</span></div>';
+            echo '<div><strong data-stat="comp-recap-minutes">' . e($compStats['minutes']) . '′</strong><span>Minutos</span></div>';
+            echo '<div><strong data-stat="comp-recap-goals">' . e($compStats['goals']) . '</strong><span>Gols</span></div>';
+            echo '<div><strong data-stat="comp-recap-assists">' . e($compStats['assists']) . '</strong><span>Assistências</span></div>';
+            echo '<div><strong data-stat="comp-recap-yellow">' . e($compStats['yellow_cards']) . '</strong><span>Amarelos</span></div>';
+            echo '<div><strong data-stat="comp-recap-red">' . e($compStats['red_cards']) . '</strong><span>Expulsões</span></div>';
+            echo '</div>';
+        }
+
         // 3. Ressalvas regulamentares e notas existentes
         if ($hasResult) {
             if (!empty($r['access_pending'])) {
