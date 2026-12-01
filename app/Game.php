@@ -785,11 +785,8 @@ final class Game {
         }
     }
     public static function summary(array $g): array {
-        $out=['goals'=>0,'assists'=>0,'minutes'=>0,'games'=>0,'average'=>0]; $sum=0;
-        foreach(Competition::playerMatches($g) as $m) if(in_array($g['club'],[$m['home'],$m['away']],true) && $m['status']==='finalizada') {
-            foreach(['goals','assists','minutes'] as $k) $out[$k]+=$m['stats'][$k]; if($m['stats']['minutes']>0) { $out['games']++; $sum+=$m['stats']['rating']; }
-        }
-        $out['average']=$out['games']?round($sum/$out['games'],2):0; return $out;
+        $season = isset($g['season']) && is_numeric($g['season']) ? (int)$g['season'] : null;
+        return CareerStats::aggregateMatches(Competition::playerMatches($g), (string)($g['club'] ?? ''), $season);
     }
 
     private static function goalConfidenceDelta(array $g, int $matchGoalsAfter = 1): int {
