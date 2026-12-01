@@ -710,6 +710,9 @@ final class CareerStats {
                 $row['exits'] = self::normalizeExits($r);
                 $row['coverage'] = self::rowCoverage($r);
                 $row['has_detail'] = ($row['starts'] !== null || $row['yellow_cards'] !== null || $row['red_cards'] !== null);
+                if (!empty($r['by_competition']) && is_array($r['by_competition'])) {
+                    $row['by_competition'] = $r['by_competition'];
+                }
                 return $row;
             }, $data['seasons'] ?? []);
 
@@ -720,7 +723,15 @@ final class CareerStats {
                 }
                 $row['exits'] = self::normalizeExits($r);
                 $row['coverage'] = self::rowCoverage($r);
-                $row['complete'] = (bool)$row['coverage']['complete'];
+                $row['complete'] = array_key_exists('complete', $r) ? ((bool)$r['complete'] && (bool)$row['coverage']['complete']) : (bool)$row['coverage']['complete'];
+                if (!empty($r['documented_seasons_only'])) {
+                    $row['documented_seasons_only'] = true;
+                    $row['complete'] = false;
+                    $row['coverage']['complete'] = false;
+                }
+                if (isset($r['documented_seasons']) && is_numeric($r['documented_seasons'])) {
+                    $row['documented_seasons'] = (int)$r['documented_seasons'];
+                }
                 return $row;
             }, $data['competitions'] ?? []);
 
@@ -767,6 +778,19 @@ final class CareerStats {
         };
 
         $seenSeasons = [];
+        $compHistoryBySeason = [];
+        foreach ($g['competition_history'] ?? [] as $ch) {
+            if (!is_array($ch) || !isset($ch['season'])) {
+                continue;
+            }
+            $chSeason = (int)$ch['season'];
+            if (!empty($ch['results']) && is_array($ch['results'])) {
+                $compHistoryBySeason[$chSeason] = array_keys($ch['results']);
+            }
+        }
+        $undocumentedCompSeasons = [];
+        $opaqueLegacySeasons = 0;
+
         foreach ($g['history'] ?? [] as $h) {
             $sNum = (int)($h['season'] ?? 0);
             $sClub = (string)($h['club'] ?? '');
@@ -775,7 +799,25 @@ final class CareerStats {
                 continue;
             }
             $seenSeasons[$sKey] = true;
-            $rows[] = $extractRow($h, $sClub, $sNum, false);
+            $row = $extractRow($h, $sClub, $sNum, false);
+            if (empty($row['by_competition'])) {
+                $knownComps = [];
+                if (!empty($h['competitions']) && is_array($h['competitions'])) {
+                    $knownComps = array_merge($knownComps, array_keys($h['competitions']));
+                }
+                if (isset($compHistoryBySeason[$sNum])) {
+                    $knownComps = array_merge($knownComps, $compHistoryBySeason[$sNum]);
+                }
+                $knownComps = array_values(array_unique($knownComps));
+                if ($knownComps) {
+                    foreach ($knownComps as $kc) {
+                        $undocumentedCompSeasons[(string)$kc] = ($undocumentedCompSeasons[(string)$kc] ?? 0) + 1;
+                    }
+                } else {
+                    $opaqueLegacySeasons++;
+                }
+            }
+            $rows[] = $row;
         }
 
         if (empty($g['starting'])) {
@@ -849,10 +891,12 @@ final class CareerStats {
                             'competition' => $compId,
                             '_known' => array_fill_keys(array_keys(self::DETAIL_KEYS), 0),
                             '_exit_known' => array_fill_keys(array_keys(self::EXIT_KEYS), 0),
+                            '_doc_seasons' => 0,
                             'coverage' => self::emptyDomainCoverage(),
                             'exits' => self::EXIT_KEYS,
                         ] + self::BASE_KEYS + self::DETAIL_KEYS;
                     }
+                    $competitions[$compId]['_doc_seasons']++;
                     $cCov = self::rowCoverage($cData);
                     $competitions[$compId]['coverage'] = self::mergeDomainCoverage($competitions[$compId]['coverage'], $cCov);
                     foreach (self::BASE_KEYS as $bk => $_) {
@@ -904,7 +948,7 @@ final class CareerStats {
         }
         unset($clubRow);
 
-        foreach ($competitions as &$compRow) {
+        foreach ($competitions as $cid => &$compRow) {
             foreach (self::DETAIL_KEYS as $dk => $_) {
                 if ($compRow['_known'][$dk] === 0) {
                     $compRow[$dk] = null;
@@ -915,8 +959,15 @@ final class CareerStats {
                     $compRow['exits'][$ek] = null;
                 }
             }
+            $hasUndocForComp = (($undocumentedCompSeasons[(string)$cid] ?? 0) > 0) || ($opaqueLegacySeasons > 0);
+            $compRow['documented_seasons'] = (int)$compRow['_doc_seasons'];
+            $compRow['documented_seasons_only'] = $hasUndocForComp;
+            if ($hasUndocForComp) {
+                $compRow['coverage']['team_matches'] = null;
+                $compRow['coverage']['complete'] = false;
+            }
             $compRow['complete'] = (bool)$compRow['coverage']['complete'];
-            unset($compRow['_known'], $compRow['_exit_known']);
+            unset($compRow['_known'], $compRow['_exit_known'], $compRow['_doc_seasons']);
         }
         unset($compRow);
 
@@ -966,14 +1017,15 @@ final class CareerStats {
             return 'Cobertura parcial: há conflito de identidade em ' . $conflicts . ' partida(s); dados indisponíveis exibem —.';
         }
         if ($tm !== null && $tm > 0) {
-            $minCov = min(
-                (int)($coverage['participation'] ?? 0),
-                (int)($coverage['yellow_cards'] ?? 0),
-                (int)($coverage['red_cards'] ?? 0)
-            );
-            return 'Cobertura parcial: indicadores completos disponíveis em ' . $minCov . ' de ' . $tm . ' partida(s); dados indisponíveis exibem —.';
+            $p = (int)($coverage['participation'] ?? 0);
+            $y = (int)($coverage['yellow_cards'] ?? 0);
+            $r = (int)($coverage['red_cards'] ?? 0);
+            return 'Cobertura parcial por domínio (participação: ' . $p . '/' . $tm
+                . ', amarelos: ' . $y . '/' . $tm
+                . ', expulsões: ' . $r . '/' . $tm
+                . '); dados indisponíveis exibem —.';
         }
-        return 'Cobertura parcial: histórico legado sem detalhamento completo; dados indisponíveis exibem —.';
+        return 'Cobertura parcial: totais abrangem apenas períodos documentados; dados indisponíveis exibem —.';
     }
 
     public static function render(array $g): void {

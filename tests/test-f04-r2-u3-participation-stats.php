@@ -540,6 +540,69 @@ u3Check(
     'C2-P03: goalHistory, annualRecap e CompetitionView::recap exibem indicação explícita de cobertura parcial'
 );
 
+// -------------------------------------------------------------------------
+// 8. C2A: Temporada legada sem by_competition + mesma competição em competition_history
+// -------------------------------------------------------------------------
+echo "8. Validando complemento pontual de cobertura histórica (C2A)...\n";
+
+$gC2A = Game::legacyCreate('Teste U3 C2A', 'Rio de Janeiro', 'RJ', 'meia');
+$gC2A['club'] = 'Flamengo-RJ';
+$gC2A['season'] = 2;
+$gC2A['stage'] = 'aposentado';
+$gC2A['history'] = [
+    ['season' => 1, 'club' => 'Flamengo-RJ', 'games' => 20, 'goals' => 4, 'assists' => 3, 'minutes' => 1500],
+];
+$gC2A['competition_history'] = [
+    ['season' => 1, 'results' => ['br-a' => ['name' => 'Série A', 'champion' => 'Palmeiras-SP', 'position' => 3]]],
+];
+$gC2A['matches'] = [$mFull]; // Temporada 2 completa em 'br-a'
+
+$colC2ABefore = CareerStats::collect($gC2A);
+$compBefore = $colC2ABefore['competitions'][0] ?? [];
+u3Check(
+    ($compBefore['competition'] ?? '') === 'br-a'
+    && ($compBefore['complete'] ?? true) === false
+    && ($compBefore['coverage']['complete'] ?? true) === false
+    && array_key_exists('team_matches', $compBefore['coverage'] ?? [])
+    && $compBefore['coverage']['team_matches'] === null
+    && !empty($compBefore['documented_seasons_only'])
+    && ($compBefore['documented_seasons'] ?? 0) === 1
+    && isset($colC2ABefore['seasons'][1]['by_competition']['br-a']),
+    'C2A: temporada legada sem by_competition impede marcar br-a como cobertura completa na carreira'
+);
+
+$retC2A = RetiredCareer::build($gC2A);
+$retC2AReloaded = json_decode((string)json_encode($retC2A), true);
+$colC2AAfter = CareerStats::collect(RetiredCareer::state($retC2AReloaded));
+$compAfter = $colC2AAfter['competitions'][0] ?? [];
+u3Check(
+    ($compAfter['competition'] ?? '') === 'br-a'
+    && ($compAfter['complete'] ?? true) === false
+    && ($compAfter['coverage']['complete'] ?? true) === false
+    && array_key_exists('team_matches', $compAfter['coverage'] ?? [])
+    && $compAfter['coverage']['team_matches'] === null
+    && !empty($compAfter['documented_seasons_only'])
+    && ($compAfter['documented_seasons'] ?? 0) === 1
+    && isset($colC2AAfter['seasons'][1]['by_competition']['br-a']),
+    'C2A: aposentadoria + recarga JSON preserva cobertura incompleta, documented_seasons_only e by_competition das temporadas'
+);
+
+// partialCoverageNote reporta cobertura por domínio sem usar min() como partidas integralmente documentadas
+$noteDomain = CareerStats::partialCoverageNote([
+    'team_matches' => 2,
+    'participation' => 1,
+    'yellow_cards' => 2,
+    'red_cards' => 1,
+    'complete' => false,
+]);
+u3Check(
+    str_contains($noteDomain, 'participação: 1/2')
+    && str_contains($noteDomain, 'amarelos: 2/2')
+    && str_contains($noteDomain, 'expulsões: 1/2')
+    && !str_contains($noteDomain, 'indicadores completos disponíveis em'),
+    'C2A: partialCoverageNote informa cobertura por domínio em vez de afirmar interseção via min()'
+);
+
 echo "\n=======================================================\n";
 echo "RESULTADO R10-F04-R2-U3: {$passCount} PASS | {$failCount} FAIL\n";
 echo "=======================================================\n";
