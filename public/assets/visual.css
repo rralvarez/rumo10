@@ -758,6 +758,12 @@ main.container {
   box-sizing: border-box;
 }
 
+.red-card-pip--unknown {
+  background: rgba(239, 68, 68, 0.72);
+  border: 1px solid #fca5a5;
+  box-sizing: border-box;
+}
+
 .red-card-count {
   font-size: 9px;
   font-weight: 800;

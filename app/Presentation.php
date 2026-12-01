@@ -482,19 +482,48 @@ final class Presentation {
             return '';
         }
 
-        $onFieldReds = class_exists('MatchDiscipline')
-            ? count(MatchDiscipline::onFieldRedMinutes($m, $club)[$side])
-            : $totalRed;
-        $onFieldReds = min($totalRed, max(0, $onFieldReds));
-        $offFieldReds = max(0, $totalRed - $onFieldReds);
+        // B06: distinguir expulsão em campo comprovada, fora de campo comprovada e contexto histórico desconhecido
+        $onFieldReds = 0;
+        $offFieldReds = 0;
+        $hasStructuredEvents = isset($m['disciplinary_events']) && is_array($m['disciplinary_events']);
+        if ($hasStructuredEvents) {
+            foreach ($m['disciplinary_events'] as $ev) {
+                if (!is_array($ev) || ($ev['side'] ?? '') !== $side) {
+                    continue;
+                }
+                if (!in_array($ev['card'] ?? null, ['second_yellow', 'direct_red'], true)) {
+                    continue;
+                }
+                if (array_key_exists('on_field', $ev)) {
+                    if (!empty($ev['on_field'])) $onFieldReds++;
+                    else $offFieldReds++;
+                }
+            }
+        } elseif ($ownSide === $side) {
+            if (array_key_exists('expulsion_on_field', $m)) {
+                if (!empty($m['expulsion_on_field'])) $onFieldReds = min($totalRed, 1);
+                else $offFieldReds = min($totalRed, 1);
+            } elseif (!empty($m['team_reduced']) && array_key_exists('red_card_minute', $m)) {
+                $onFieldReds = min($totalRed, 1);
+            }
+        }
+        $onFieldReds = min($totalRed, $onFieldReds);
+        $offFieldReds = min(max(0, $totalRed - $onFieldReds), $offFieldReds);
+        $unknownReds = max(0, $totalRed - $onFieldReds - $offFieldReds);
 
         $plural = $totalRed === 1 ? 'expulsão' : 'expulsões';
-        if ($offFieldReds === 0) {
+        if ($unknownReds > 0 && $onFieldReds === 0 && $offFieldReds === 0) {
+            $label = "{$totalRed} {$plural}";
+        } elseif ($offFieldReds === 0 && $unknownReds === 0) {
             $label = "{$totalRed} {$plural} em campo";
-        } elseif ($onFieldReds === 0) {
+        } elseif ($onFieldReds === 0 && $unknownReds === 0) {
             $label = "{$totalRed} {$plural} fora de campo (equipe sem inferioridade numérica)";
         } else {
-            $label = "{$totalRed} {$plural} ({$onFieldReds} em campo, {$offFieldReds} fora de campo)";
+            $parts = [];
+            if ($onFieldReds > 0) $parts[] = "{$onFieldReds} em campo";
+            if ($offFieldReds > 0) $parts[] = "{$offFieldReds} fora de campo";
+            if ($unknownReds > 0) $parts[] = "{$unknownReds} sem contexto detalhado";
+            $label = "{$totalRed} {$plural} (" . implode(', ', $parts) . ')';
         }
 
         $pips = '';
@@ -505,13 +534,16 @@ final class Presentation {
             for ($i = 0; $i < $offFieldReds; $i++) {
                 $pips .= '<span class="red-card-pip red-card-pip--bench" aria-hidden="true"></span>';
             }
+            for ($i = 0; $i < $unknownReds; $i++) {
+                $pips .= '<span class="red-card-pip red-card-pip--unknown" aria-hidden="true"></span>';
+            }
         } else {
-            $pipClass = $onFieldReds > 0 ? 'red-card-pip--field' : 'red-card-pip--bench';
+            $pipClass = $onFieldReds > 0 ? 'red-card-pip--field' : ($offFieldReds > 0 ? 'red-card-pip--bench' : 'red-card-pip--unknown');
             $pips .= '<span class="red-card-pip ' . $pipClass . '" aria-hidden="true"></span>';
             $pips .= '<span class="red-card-count" aria-hidden="true">×' . e($totalRed) . '</span>';
         }
 
-        return '<span class="team-red-cards" role="img" aria-label="' . e($label) . '" title="' . e($label) . '" data-side="' . e($side) . '" data-red-total="' . e($totalRed) . '" data-red-field="' . e($onFieldReds) . '">' . $pips . '</span>';
+        return '<span class="team-red-cards" role="img" aria-label="' . e($label) . '" title="' . e($label) . '" data-side="' . e($side) . '" data-red-total="' . e($totalRed) . '" data-red-field="' . e($onFieldReds) . '" data-red-off="' . e($offFieldReds) . '" data-red-unknown="' . e($unknownReds) . '">' . $pips . '</span>';
     }
 
     public static function radio(array $m): void {

@@ -520,6 +520,7 @@ final class Game {
             'type' => $type,
             'on_ball' => $onBall,
             'roll' => $roll,
+            'version' => (int)($g['version'] ?? 0),
         ]);
         if (!empty($discRes['late_tackle_note'])) {
             $text .= ' Você chega atrasado e comete falta.';

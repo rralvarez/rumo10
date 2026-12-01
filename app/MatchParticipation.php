@@ -1190,13 +1190,10 @@ final class MatchParticipation {
             || (int)($st['yellow_cards'] ?? 0) >= 2
             || (!array_key_exists('red_cards', $st) && (int)($st['cards'] ?? 0) >= 2);
 
-        $hasStructuredExpulsion = $state === self::STATE_SENT_OFF
-            || $exitReason === 'sent_off'
-            || !empty($m['red_card_minute'])
-            || (int)($st['red_cards'] ?? 0) > 0
-            || $hasDirectRedStruct
-            || $hasSecondYellowStruct
-            || (int)($st['cards_red'] ?? 0) > 0;
+        $offFieldExp = (isset($m['off_field_expulsion']) && is_array($m['off_field_expulsion']) && ($m['expulsion_on_field'] ?? null) === false)
+            ? $m['off_field_expulsion']
+            : null;
+        $isBenchExpulsion = (($m['expulsion_on_field'] ?? null) === false && empty($m['entered_on_field']));
 
         $structuredSubKind = in_array($exitReason, ['injury', 'fatigue', 'tactical'], true) ? $exitReason : null;
         $hasStructuredSub = $state === self::STATE_SUBSTITUTED_OUT
@@ -1205,9 +1202,20 @@ final class MatchParticipation {
             || !empty($m['sub_out_recorded'])
             || $lineup === 'substituído';
 
+        $hasStructuredExpulsion = $state === self::STATE_SENT_OFF
+            || $exitReason === 'sent_off'
+            || !empty($m['red_card_minute'])
+            || (int)($st['red_cards'] ?? 0) > 0
+            || $hasDirectRedStruct
+            || $hasSecondYellowStruct
+            || (int)($st['cards_red'] ?? 0) > 0;
+
+        // Sanção disciplinar fora de campo após substituição legítima não constitui conflito causal de saída de campo
+        $hasFieldExpulsion = ($offFieldExp !== null && $hasStructuredSub) ? false : $hasStructuredExpulsion;
+
         $logExit = self::extractLogExitEvent($m);
 
-        if (!$hasStructuredExpulsion && !$hasStructuredSub && !$logExit['found']) {
+        if (!$hasFieldExpulsion && !$hasStructuredSub && !$logExit['found']) {
             return [
                 'status' => 'none',
                 'cause_conflict' => false,
@@ -1219,18 +1227,19 @@ final class MatchParticipation {
                 'pending_future' => $logExit['pending_future'],
                 'has_structured_expulsion' => false,
                 'structured_subtype' => null,
+                'off_field_expulsion' => $offFieldExp,
             ];
         }
 
         $causeConflict = $logExit['cause_conflict']
-            || ($hasStructuredExpulsion && $hasStructuredSub)
-            || ($hasStructuredExpulsion && $logExit['found'] && $logExit['kind'] !== 'sent_off')
-            || ($hasStructuredSub && $logExit['found'] && $logExit['kind'] === 'sent_off')
-            || ($structuredSubKind !== null && $logExit['found'] && $logExit['kind'] !== null && $logExit['kind'] !== $structuredSubKind);
+            || ($hasFieldExpulsion && $hasStructuredSub)
+            || ($hasFieldExpulsion && $logExit['found'] && $logExit['kind'] !== 'sent_off')
+            || ($hasStructuredSub && $logExit['found'] && $logExit['kind'] === 'sent_off' && $offFieldExp === null)
+            || ($structuredSubKind !== null && $logExit['found'] && $logExit['kind'] !== null && $logExit['kind'] !== $structuredSubKind && $offFieldExp === null);
 
         $kind = null;
         if (!$causeConflict) {
-            if ($hasStructuredExpulsion || $logExit['kind'] === 'sent_off') {
+            if ($hasFieldExpulsion || ($logExit['kind'] === 'sent_off' && $offFieldExp === null)) {
                 $kind = 'sent_off';
             } elseif ($structuredSubKind !== null) {
                 $kind = $structuredSubKind;
@@ -1286,11 +1295,11 @@ final class MatchParticipation {
                         $timeConflict = true;
                     } else {
                         $redMin = (int)$m['red_card_minute'];
-                        if ($redMin <= 0 || $redMin > self::MAX_VALID_MINUTE || ($entry !== null && $redMin < $entry)) {
+                        if ($redMin <= 0 || $redMin > self::MAX_VALID_MINUTE || (!$isBenchExpulsion && $entry !== null && $redMin < $entry)) {
                             $timeConflict = true;
                         } elseif ($redMin > 90 && ($matchMinute === null || $matchMinute < $redMin)) {
                             $timeConflict = true;
-                        } elseif ($exit !== null && $exit > 0 && $exit < 90 && $exit !== $redMin) {
+                        } elseif (!$isBenchExpulsion && $exit !== null && $exit > 0 && $exit < 90 && $exit !== $redMin) {
                             $timeConflict = true;
                         } else {
                             $structuredExit = $redMin;
@@ -1356,6 +1365,7 @@ final class MatchParticipation {
             'pending_future' => $logExit['pending_future'],
             'has_structured_expulsion' => $hasStructuredExpulsion,
             'structured_subtype' => $structuredSubtype,
+            'off_field_expulsion' => $offFieldExp,
         ];
     }
 
@@ -1365,7 +1375,13 @@ final class MatchParticipation {
      */
     public static function isSentOff(array $m): bool {
         $resolved = self::resolveExit($m);
-        return !$resolved['cause_conflict'] && $resolved['kind'] === 'sent_off';
+        if ($resolved['cause_conflict']) {
+            return false;
+        }
+        if ($resolved['kind'] === 'sent_off') {
+            return true;
+        }
+        return !empty($resolved['off_field_expulsion']);
     }
 
     /**

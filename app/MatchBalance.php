@@ -65,11 +65,11 @@ final class MatchBalance {
      $cOpp = 0;
      foreach ($oppReds as $rm) { if ($rm <= $a) $cOpp++; }
      $net = $cOwn - $cOpp;
+     // Preserva estritamente os coeficientes homologados (0.75 / 1.20) como limitação provisória
+     // até a calibração multi-expulsão dedicada no Lote 06 (F14).
      $mult = match (true) {
-      $net >= 2 => 0.62,
-      $net === 1 => 0.75,
-      $net === -1 => 1.20,
-      $net <= -2 => 1.32,
+      $net >= 1 => 0.75,
+      $net <= -1 => 1.20,
       default => 1.0,
      };
      $partitioned += ($mean * $dt / 90.0) * $mult;
@@ -77,8 +77,20 @@ final class MatchBalance {
     $expected = $partitioned;
    }
   }
-  if($side===$own){$pending=$m['pending_personal_expectation']??0;$discount=min($expected,$pending);$expected-=$discount;$m['pending_personal_expectation']=$pending-$discount;
-   $available=max(0,$mean-($m['background_expected_spent']??0)-($m['personal_expected_spent']??0));$expected=min($expected,$available);$m['background_expected_spent']=($m['background_expected_spent']??0)+$expected;}
+  if($side===$own){
+   $pending=$m['pending_personal_expectation']??0;$discount=min($expected,$pending);$expected-=$discount;$m['pending_personal_expectation']=$pending-$discount;
+   // Quando o adversário sofre expulsão em campo, o orçamento ofensivo da equipe comporta o ganho proporcional (+20%) sem truncamento artificial
+   $budgetMean=$mean;
+   if(class_exists('MatchDiscipline')) {
+    $redsBudget=MatchDiscipline::onFieldRedMinutes($m,$club);
+    $ownSideKey=($own==='hg')?'home':'away';
+    $oppSideKey=($ownSideKey==='home')?'away':'home';
+    if(count($redsBudget[$oppSideKey])>count($redsBudget[$ownSideKey])) {
+     $budgetMean=$mean*1.20;
+    }
+   }
+   $available=max(0,$budgetMean-($m['background_expected_spent']??0)-($m['personal_expected_spent']??0));$expected=min($expected,$available);$m['background_expected_spent']=($m['background_expected_spent']??0)+$expected;
+  }
   return max(0,$expected);
  }
 }
