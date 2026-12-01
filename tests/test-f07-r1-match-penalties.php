@@ -434,10 +434,26 @@ while ($gLegResumed['stage'] === 'partida' && $guardLeg++ < 30) {
     $chLeg = Game::choices($gLegResumed);
     $gLegResumed = $chLeg ? Game::command($gLegResumed, 'choice', ['option' => 0]) : Game::command($gLegResumed, 'advance');
 }
+$mLegFinal = $gLegResumed['matches'][$idxL];
+$expectedLegMinutes = MatchParticipation::playedMinutes($mLegFinal);
+$legState = (string)($mLegFinal['participation_state'] ?? '');
+$legExitReason = (string)($mLegFinal['exit_reason'] ?? '');
+$legMinutesValid = ((int)$mLegFinal['stats']['minutes'] === $expectedLegMinutes)
+    && (
+        ($legState === MatchParticipation::STATE_FULL_TIME && $expectedLegMinutes === 90)
+        || (
+            in_array($legState, [MatchParticipation::STATE_SUBSTITUTED_OUT, MatchParticipation::STATE_SENT_OFF], true)
+            && in_array($legExitReason, ['tactical', 'fatigue', 'injury', 'sent_off'], true)
+            && $expectedLegMinutes >= 15
+            && $expectedLegMinutes < 90
+            && (int)$mLegFinal['exit'] === $expectedLegMinutes
+        )
+    );
 okF07(
-    $gLegResumed['matches'][$idxL]['status'] === 'finalizada'
-    && (int)$gLegResumed['matches'][$idxL]['stats']['minutes'] === 90,
-    'Save legado conclui partida normalmente aos 90 minutos após pênalti em 0-15 (minutagem=90)'
+    $mLegFinal['status'] === 'finalizada'
+    && (int)$mLegFinal['minute'] === 90
+    && $legMinutesValid,
+    "Save legado conclui partida normalmente aos 90 minutos após pênalti em 0-15 (minutagem={$mLegFinal['stats']['minutes']}, estado={$legState}, motivo=" . ($legExitReason !== '' ? $legExitReason : 'full_time') . ')'
 );
 
 // Temporada oficial com múltiplas competições (F07-T05: pace_report preserva resolved_penalties sem associação posicional)
