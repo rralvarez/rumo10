@@ -125,6 +125,9 @@ final class CompetitionView {
             echo '<div><strong data-stat="comp-recap-yellow">' . e($fmtC($compStats['yellow_cards'])) . '</strong><span>Amarelos</span></div>';
             echo '<div><strong data-stat="comp-recap-red">' . e($fmtC($compStats['red_cards'])) . '</strong><span>Expulsões</span></div>';
             echo '</div>';
+            if (!empty($compStats['coverage']) && empty($compStats['coverage']['complete'])) {
+                echo '<p class="subtle">' . e(CareerStats::partialCoverageNote($compStats['coverage'])) . '</p>';
+            }
         }
 
         // 3. Ressalvas regulamentares e notas existentes

@@ -519,7 +519,11 @@ final class Presentation {
         echo '<div><strong data-stat="competition-unused-bench">'.e($fmtNull($compSummary['unused_bench'])).'</strong><span>Banco s/ entrar</span></div>';
         echo '<div><strong data-stat="competition-yellow">'.e($fmtNull($compSummary['yellow_cards'])).'</strong><span>Amarelos</span></div>';
         echo '<div><strong data-stat="competition-red">'.e($fmtNull($compSummary['red_cards'])).'</strong><span>Expulsões</span></div>';
-        echo '</div></div>';
+        echo '</div>';
+        if (!empty($compSummary['coverage']) && empty($compSummary['coverage']['complete'])) {
+            echo '<p class="subtle">' . e(CareerStats::partialCoverageNote($compSummary['coverage'])) . '</p>';
+        }
+        echo '</div>';
         echo '<div class="history-stat-group">';
         echo '<h3 class="history-stat-title">Temporada '.e($g['season']).' (Total acumulado)</h3>';
         echo '<div class="stat-strip" aria-label="Estatísticas na temporada">';
@@ -532,7 +536,11 @@ final class Presentation {
         echo '<div><strong data-stat="season-unused-bench">'.e($fmtNull($summary['unused_bench'])).'</strong><span>Banco s/ entrar</span></div>';
         echo '<div><strong data-stat="season-yellow">'.e($fmtNull($summary['yellow_cards'])).'</strong><span>Amarelos</span></div>';
         echo '<div><strong data-stat="season-red">'.e($fmtNull($summary['red_cards'])).'</strong><span>Expulsões</span></div>';
-        echo '</div></div>';
+        echo '</div>';
+        if (!empty($summary['coverage']) && empty($summary['coverage']['complete'])) {
+            echo '<p class="subtle">' . e(CareerStats::partialCoverageNote($summary['coverage'])) . '</p>';
+        }
+        echo '</div>';
         if(!$rows) echo '<p class="subtle">Seu histórico aparecerá após a primeira partida.</p>';
         else {
             echo '<details'.($g['stage']==='fim_semana'?' open':'').'><summary>Gols por rodada</summary><ol class="goal-list">';
@@ -597,6 +605,9 @@ final class Presentation {
             echo '<div class="recap-stat-card"><strong data-stat="recap-tackles">' . $tackles . '</strong><span>' . ($tackles === 1 ? 'Desarme' : 'Desarmes') . '</span></div>';
         }
         echo '</div>';
+        if (!empty($summary['coverage']) && empty($summary['coverage']['complete'])) {
+            echo '<p class="subtle">' . e(CareerStats::partialCoverageNote($summary['coverage'])) . '</p>';
+        }
         echo '</section>';
 
         // 3. Resultados das competições da temporada

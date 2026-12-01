@@ -375,12 +375,17 @@ u3Check(
     'C1-P02: aposentadoria + recarga JSON preserva estritamente null (nunca converte para 0)'
 );
 
-// C1-P04a: Competições e fases distintas sem colisão + registros divergentes não descartados
+// C1-P04a / C2-P01: Competições e fases distintas sem colisão; versão divergente da mesma identidade não duplica partida
 $mPhaseLiga = makeU3Match(['competition' => 'br-a', 'phase' => 'liga', 'round' => 1, 'home' => 'Flamengo-RJ', 'away' => 'Palmeiras-SP', 'hg' => 1, 'ag' => 0]);
 $mPhaseSemi = makeU3Match(['competition' => 'br-a', 'phase' => 'semifinal', 'round' => 1, 'home' => 'Flamengo-RJ', 'away' => 'Palmeiras-SP', 'hg' => 2, 'ag' => 1]);
 $mDivergentSameKey = makeU3Match(['competition' => 'br-a', 'phase' => 'liga', 'round' => 1, 'home' => 'Flamengo-RJ', 'away' => 'Palmeiras-SP', 'hg' => 3, 'ag' => 3]);
 $aggPhases = CareerStats::aggregateMatches([$mPhaseLiga, $mPhaseSemi, $mPhaseLiga, $mDivergentSameKey], 'Flamengo-RJ', 1);
-u3Check($aggPhases['team_matches'] === 3, 'C1-P04: fases distintas não colidem, duplicata exata é removida e registro divergente é preservado');
+u3Check(
+    $aggPhases['team_matches'] === 2
+    && $aggPhases['coverage']['identity_conflicts'] === 1
+    && $aggPhases['coverage']['complete'] === false,
+    'C2-P01: 2 identidades distintas geram team_matches=2 com 1 conflito de identidade (sem dupla contagem)'
+);
 
 // C1-P04b: Confronto direto de valores externos do pace_report com objeto participation canônico
 $gRap = Game::legacyCreate('Teste U3 Paridade', 'Rio de Janeiro', 'RJ', 'meia');
@@ -415,6 +420,125 @@ ob_start();
 CompetitionView::recap($gCareer);
 $htmlComp = ob_get_clean();
 u3Check(str_contains($htmlComp, 'data-stat="comp-recap-sub-in"') && str_contains($htmlComp, 'data-stat="comp-recap-unused-bench"'), 'C1-P05: CompetitionView::recap exibe reservas utilizados e banco sem entrar');
+
+// -------------------------------------------------------------------------
+// 7. C2-P01 a C2-P03: Integridade conclusiva (ordem, parciais e cobertura)
+// -------------------------------------------------------------------------
+echo "7. Validando integridade conclusiva C2 (C2-P01 a C2-P03)...\n";
+
+// C2-P01: Independência da ordem dos registros em conflito de identidade
+$v1 = makeU3Match(['competition' => 'br-a', 'phase' => 'liga', 'round' => 30, 'hg' => 2, 'ag' => 0, 'stats' => ['goals' => 1, 'assists' => 0, 'yellow_cards' => 1, 'red_cards' => 0, 'minutes' => 90, 'rating' => 8.0]]);
+$v2 = makeU3Match(['competition' => 'br-a', 'phase' => 'liga', 'round' => 30, 'hg' => 2, 'ag' => 1, 'stats' => ['goals' => 0, 'assists' => 0, 'yellow_cards' => 1, 'red_cards' => 0, 'minutes' => 70, 'rating' => 7.0], 'exit' => 70, 'participation_state' => MatchParticipation::STATE_SUBSTITUTED_OUT, 'exit_reason' => 'tactical', 'sub_out_recorded' => true]);
+$ordAB = CareerStats::aggregateMatches([$v1, $v2], 'Flamengo-RJ', 1);
+$ordBA = CareerStats::aggregateMatches([$v2, $v1], 'Flamengo-RJ', 1);
+u3Check(
+    $ordAB === $ordBA
+    && $ordAB['team_matches'] === 1
+    && $ordAB['coverage']['identity_conflicts'] === 1
+    && $ordAB['yellow_cards'] === 1
+    && $ordAB['goals'] === 0
+    && $ordAB['minutes'] === 0,
+    'C2-P01: conflito de identidade é independente da ordem, preserva consenso (CA=1) e não soma versões divergentes'
+);
+
+// C2-P01: Partidas distintas por grupo não colidem
+$mGrp1 = makeU3Match(['competition' => 'sp-a1', 'phase' => 'liga', 'group' => 1, 'round' => 1]);
+$mGrp2 = makeU3Match(['competition' => 'sp-a1', 'phase' => 'liga', 'group' => 2, 'round' => 1]);
+$aggGrps = CareerStats::aggregateMatches([$mGrp1, $mGrp2], 'Flamengo-RJ', 1);
+u3Check($aggGrps['team_matches'] === 2 && $aggGrps['coverage']['identity_conflicts'] === 0, 'C2-P01: partidas em grupos distintos são preservadas sem conflito');
+
+// C2-P02a: Vermelho direto sem campo yellow_cards (e sem cards=1) mantém yellow_cards=null
+$mDirRedNoY = [
+    'competition' => 'br-a', 'phase' => 'liga', 'round' => 31, 'home' => 'Flamengo-RJ', 'away' => 'Palmeiras-SP',
+    'hg' => 0, 'ag' => 1, 'status' => 'finalizada', 'minute' => 90, 'lineup' => 'titular',
+    'participation_state' => MatchParticipation::STATE_SENT_OFF, 'entry' => 0, 'exit' => 60, 'red_card_minute' => 60,
+    'entered_on_field' => true,
+    'stats' => ['goals' => 0, 'assists' => 0, 'direct_red' => 1, 'red_cards' => 1, 'minutes' => 60, 'rating' => 4.5],
+    'log' => [],
+];
+$sDirNoY = CareerStats::matchSummary($mDirRedNoY);
+u3Check(
+    $sDirNoY['red_cards'] === 1 && $sDirNoY['direct_red'] === 1 && $sDirNoY['second_yellow'] === 0 && $sDirNoY['yellow_cards'] === null,
+    'C2-P02: vermelho direto sem campo yellow_cards mantém yellow_cards=null (nunca fabrica 0)'
+);
+
+// C2-P02b: Registros disciplinares parcialmente preenchidos mantêm independência
+$mOnlyRed0 = makeU3Match(['round' => 32, 'stats' => ['goals' => 0, 'assists' => 0, 'red_cards' => 0, 'minutes' => 90, 'rating' => 7.0]]);
+$sOnlyRed0 = CareerStats::matchSummary($mOnlyRed0);
+u3Check($sOnlyRed0['red_cards'] === 0 && $sOnlyRed0['yellow_cards'] === null, 'C2-P02: red_cards=0 sem yellow_cards/cards preserva yellow_cards=null');
+
+$mOnlyYel1 = makeU3Match(['round' => 33, 'stats' => ['goals' => 0, 'assists' => 0, 'yellow_cards' => 1, 'minutes' => 90, 'rating' => 7.0]]);
+$sOnlyYel1 = CareerStats::matchSummary($mOnlyYel1);
+u3Check($sOnlyYel1['yellow_cards'] === 1 && $sOnlyYel1['red_cards'] === null, 'C2-P02: yellow_cards=1 sem red_cards/cards preserva red_cards=null');
+
+// C2-P02c: Preservação de minutagem histórica válida em save legado pré-F04 com metadados insuficientes
+$mLegPreF04 = [
+    'home' => 'Flamengo-RJ', 'away' => 'Santos-SP', 'hg' => 1, 'ag' => 1, 'round' => 34, 'status' => 'finalizada',
+    'lineup' => 'reserva', 'entry' => 65, 'exit' => 90,
+    'stats' => ['goals' => 0, 'assists' => 1, 'minutes' => 25, 'rating' => 7.1],
+    'log' => [],
+];
+$sLegPre = CareerStats::matchSummary($mLegPreF04);
+u3Check($sLegPre['minutes'] === 25 && $sLegPre['played'] === true && $sLegPre['role'] === null, 'C2-P02: save legado pré-F04 preserva minutagem histórica (25\') sem fabricar role');
+
+// C2-P02d: Ausência de classificação indevida de unused_bench com evidência formal não reconciliada ou participated_on_field
+$mUnrecBench = makeU3Match([
+    'round' => 35, 'lineup' => 'reserva', 'participation_state' => MatchParticipation::STATE_ON_BENCH,
+    'entry' => 70, 'exit' => 90, 'entered_on_field' => false,
+    'log' => [['minute' => 70, 'text' => "70' | Você entra em campo no lugar de um companheiro.", 'source' => 'engine']],
+]);
+$sUnrecBench = CareerStats::matchSummary($mUnrecBench);
+u3Check($sUnrecBench['role'] === null, 'C2-P02: evidência formal de entrada não reconciliada com ON_BENCH não vira unused_bench');
+
+$mPartFlagBench = makeU3Match([
+    'round' => 36, 'lineup' => 'reserva', 'participation_state' => MatchParticipation::STATE_ON_BENCH,
+    'entry' => 90, 'exit' => 90, 'entered_on_field' => false, 'participated_on_field' => true,
+]);
+$sPartFlagBench = CareerStats::matchSummary($mPartFlagBench);
+u3Check($sPartFlagBench['role'] === null, 'C2-P02: marcador participated_on_field impede classificação como unused_bench');
+
+// C2-P03: Cobertura granular preservada antes e depois da aposentadoria (sem substituir team_matches por games)
+$gCovRet = Game::legacyCreate('Teste U3 Cov Ret', 'Rio de Janeiro', 'RJ', 'meia');
+$gCovRet['club'] = 'Flamengo-RJ';
+$gCovRet['season'] = 2;
+$gCovRet['stage'] = 'aposentado';
+$gCovRet['history'] = [
+    ['season' => 1, 'club' => 'Flamengo-RJ', 'games' => 15, 'goals' => 3, 'assists' => 2, 'minutes' => 1200],
+];
+$gCovRet['matches'] = [$mFull, $mBareLeg2 + ['competition' => 'br-a']];
+$colBeforeRet = CareerStats::collect($gCovRet);
+$retCovBuild = RetiredCareer::build($gCovRet);
+$retCovReloaded = json_decode((string)json_encode($retCovBuild), true);
+$colAfterRet = CareerStats::collect(RetiredCareer::state($retCovReloaded));
+u3Check(
+    $colBeforeRet['seasons'][0]['coverage']['team_matches'] === null
+    && $colAfterRet['seasons'][0]['coverage']['team_matches'] === null
+    && $colBeforeRet['coverage']['team_matches'] === null
+    && $colAfterRet['coverage']['team_matches'] === null
+    && $colAfterRet['coverage']['complete'] === false
+    && $colAfterRet['competitions'][0]['complete'] === false,
+    'C2-P03: team_matches desconhecido permanece null (nunca substituído por games) antes e depois da aposentadoria'
+);
+
+// C2-P03: Indicação de cobertura parcial nas interfaces (goalHistory, annualRecap, CompetitionView::recap)
+$gPartialUi = Game::legacyCreate('Teste U3 Partial UI', 'Rio de Janeiro', 'RJ', 'meia');
+$gPartialUi['club'] = 'Flamengo-RJ';
+$gPartialUi['matches'] = [$mFull, $mBareLeg2];
+ob_start();
+Presentation::goalHistory($gPartialUi);
+$htmlPartGoals = ob_get_clean();
+ob_start();
+Presentation::annualRecap($gPartialUi);
+$htmlPartAnnual = ob_get_clean();
+ob_start();
+CompetitionView::recap($gPartialUi);
+$htmlPartComp = ob_get_clean();
+u3Check(
+    str_contains($htmlPartGoals, 'Cobertura parcial')
+    && str_contains($htmlPartAnnual, 'Cobertura parcial')
+    && str_contains($htmlPartComp, 'Cobertura parcial'),
+    'C2-P03: goalHistory, annualRecap e CompetitionView::recap exibem indicação explícita de cobertura parcial'
+);
 
 echo "\n=======================================================\n";
 echo "RESULTADO R10-F04-R2-U3: {$passCount} PASS | {$failCount} FAIL\n";
