@@ -677,6 +677,10 @@ final class Game {
             MatchMomentum::reset($m);
             $m['status']='finalizada';
         }
+        if ($span > 0 && in_array($next, [60, 70, 80], true)) {
+            MatchParticipation::evaluateBenchEntry($m, $g, $next);
+            MatchParticipation::evaluateStarterSubstitution($m, $g, $next);
+        }
         MatchParticipation::sync($m, $g, $next);
         $m['log'][]=['minute'=>$next,'text'=>'Placar: '.$m['hg'].' × '.$m['ag'].'.'];
         if($next>=90) {
