@@ -308,25 +308,42 @@ final class MatchDiscipline {
         $energia = (int)($g['states']['energia'] ?? 80);
         $foco = (int)($g['states']['foco'] ?? 50);
 
-        // 1. Falha grave em desarme com disputa de bola -> falta, amarelo ou vermelho direto (jogo brusco grave)
-        if (!$roll['success'] && ($roll['class'] ?? '') === 'falha_grave' && $onBall && $type === 'desarme') {
-            $rollVal = (int)($roll['roll'] ?? 85);
-            $severeThreshold = 96;
-            if ($riscoCartao >= 55 || ($energia < 30 && $foco < 30)) {
-                $severeThreshold = 92;
-            }
-            $redProb = ($rollVal >= $severeThreshold) ? ($riscoCartao >= 55 ? 25 : 18) : 0;
-            if ($redProb > 0 && random_int(1, 100) <= $redProb) {
-                $res = self::recordFoul($g, $m, 'serious_foul_play', true, $occKey);
+        // 1. Disputa de bola em desarme malsucedido -> avalia falta, amarelo ou vermelho direto (jogo brusco grave)
+        // Aplica-se a todas as 6 posições jogáveis conforme o contexto da jogada, gravidade e estados existentes.
+        if (!$roll['success'] && $onBall && $type === 'desarme') {
+            $rawRoll = (int)($roll['roll'] ?? 85);
+            $rollPct = ($rawRoll > 100) ? ($rawRoll / 100.0) : (float)$rawRoll;
+            if (($roll['class'] ?? '') === 'falha_grave') {
+                $severeThreshold = 96.0;
+                if ($riscoCartao >= 55 || ($energia < 30 && $foco < 30)) {
+                    $severeThreshold = 92.0;
+                }
+                $redProb = ($rollPct >= $severeThreshold) ? ($riscoCartao >= 55 ? 25 : 18) : 0;
+                if ($redProb > 0 && random_int(1, 100) <= $redProb) {
+                    $res = self::recordFoul($g, $m, 'serious_foul_play', true, $occKey);
+                    return $res + ['late_tackle_note' => true];
+                }
+                $yellowChance = min(55, 38 + intdiv($riscoCartao, 8));
+                if (random_int(1, 100) <= $yellowChance) {
+                    $res = self::recordFoul($g, $m, 'late_tackle', false, $occKey);
+                    return $res + ['late_tackle_note' => true];
+                }
+                $res = self::recordFoul($g, $m, 'tactical', false, $occKey);
                 return $res + ['late_tackle_note' => true];
             }
-            $yellowChance = min(45, 30 + intdiv($riscoCartao, 10));
-            if (random_int(1, 100) <= $yellowChance) {
-                $res = self::recordFoul($g, $m, 'late_tackle', false, $occKey);
+
+            // Falha comum em desarme: parte das vezes o marcador é superado limpamente; parte gera falta tática ou amarelo
+            $foulChance = min(60, 32 + intdiv($riscoCartao, 4) + ($energia < 40 ? 10 : 0) + ($foco < 35 ? 6 : 0));
+            if (random_int(1, 100) <= $foulChance) {
+                $yellowChance = min(45, 22 + intdiv($riscoCartao, 4) + ($energia < 35 ? 8 : 0));
+                if (random_int(1, 100) <= $yellowChance) {
+                    $res = self::recordFoul($g, $m, 'late_tackle', false, $occKey);
+                    return $res + ['late_tackle_note' => true];
+                }
+                $res = self::recordFoul($g, $m, 'tactical', false, $occKey);
                 return $res + ['late_tackle_note' => true];
             }
-            $res = self::recordFoul($g, $m, 'tactical', false, $occKey);
-            return $res + ['late_tackle_note' => true];
+            return $empty;
         }
 
         // 2. Simulação malsucedida (situação 7, alternativa 3)
@@ -362,12 +379,18 @@ final class MatchDiscipline {
             return ['card' => null, 'text' => '', 'late_tackle_note' => false, 'event_id' => $res['event_id'] ?? ''];
         }
 
-        // 4. Alternativa explicitamente marcada com card_risk (comportamental: advertência, não agressão direta)
+        // 4. Alternativa explicitamente marcada com card_risk ou código comportamental 'reclamar' (advertência, nunca agressão direta)
         if (!empty($option['card_risk'])) {
             $cardRisk = (int)$option['card_risk'];
             $chance = min(50, $cardRisk + intdiv($riscoCartao, 5));
             if (random_int(1, 100) <= $chance) {
                 $res = self::recordFoul($g, $m, 'argument', false, $occKey);
+                return $res + ['late_tackle_note' => false];
+            }
+        } elseif (($option['code'] ?? '') === 'reclamar') {
+            $chance = min(35, 15 + intdiv($riscoCartao, 5));
+            if (random_int(1, 100) <= $chance) {
+                $res = self::recordFoul($g, $m, 'dissent', false, $occKey);
                 return $res + ['late_tackle_note' => false];
             }
         }

@@ -116,9 +116,40 @@ final class PlayMode {
                     };
                     $score+=$effChance+$styleBonus;
                 } else {
-                    $preferred=$plan==='coletivo'?'passe':(in_array($g['position'],['zagueiro','lateral','volante'],true)?'desarme':'chute');
-                    if(in_array($plan,['protagonismo','coletivo'],true)||(PlayerDevelopment::enabled($g)&&$plan==='evolucao'))$score+=($o['action']===$preferred?30:0);
-                    elseif($plan==='equilibrio')$score+=Game::chance($g,$o)/2;
+                    $isDefender = in_array($g['position'], ['zagueiro', 'lateral', 'volante'], true);
+                    $preferred = $plan === 'coletivo' ? 'passe' : ($isDefender ? 'desarme' : 'chute');
+                    if (in_array($plan, ['protagonismo', 'coletivo'], true) || (PlayerDevelopment::enabled($g) && $plan === 'evolucao')) {
+                        $score += ($o['action'] === $preferred ? 30 : 0);
+                    } elseif ($plan === 'equilibrio') {
+                        $score += Game::chance($g, $o) / 2;
+                    }
+                    // U2: Em situações defensivas/pressão que oferecem desarme (effects=[]), compensa o viés estrutural
+                    // sem criar cotas e preservando a identidade de cada estratégia e a maior exposição natural dos defensores.
+                    if (($o['action'] ?? '') === 'desarme') {
+                        $sceneTags = $sid >= 2000 ? (Scenes::catalog()[$sid]['tags'] ?? []) : [];
+                        $isDefensiveContext = in_array('defesa', $sceneTags, true)
+                            || in_array('concentracao', $sceneTags, true)
+                            || ($sid >= 1125 && $sid <= 1139)
+                            || $sid === 0;
+                        if ($isDefensiveContext) {
+                            $tackleBonus = $isDefender
+                                ? match ($plan) {
+                                    'protagonismo' => 0,
+                                    'coletivo' => 14,
+                                    'evolucao' => 16,
+                                    'equilibrio' => 10,
+                                    default => 8,
+                                }
+                                : match ($plan) {
+                                    'protagonismo' => 12,
+                                    'coletivo' => 10,
+                                    'evolucao' => 12,
+                                    'equilibrio' => 8,
+                                    default => 8,
+                                };
+                            $score += $tackleBonus;
+                        }
+                    }
                     // Evolução varia a prática e nunca força uma ação inexistente no contexto.
                 }
             }
