@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import subprocess
 import tarfile
@@ -19,8 +20,14 @@ V8_BUILD = "baeec12bc0153980e4fdce31d897343ed753214d"
 
 V3_CONTRACT = "rumo10-development-v3"
 F05_CONTRACT = "rumo10-discipline-f05-v1"
-TRUSTED_F05_ORACLE_SHA256 = "4021fee53bd1df91a27085f8dcba2aae1e8956f7cde7661190235b4856a049f2"
+
+# Digests canônicos (LF) pinados no produtor confiável (P1-01 / P1-02)
+TRUSTED_F05_SUPERVISOR_SHA256 = "c49add9bfe7010fa0fb8803d90092b99b9c93c3934a60e5ce57190b9d8683b1c"
+TRUSTED_F05_WORKER_SHA256 = "c720286ca7d4a98f5fa311078e7415bb05c0fd35a8cf47ca0dcc733fcf138350"
 TRUSTED_F05_FIXTURES_SHA256 = "5ffa60edb82ed65fd527a9dd4d686f5a18605603fa7f8a254c0239d8849e11d7"
+TRUSTED_F05_AUX_MANIFEST_SHA256 = "d8f74fb52070edf6e214134456b897943bb4f8f81d14bcdcaa331716a7352f5f"
+
+MANDATORY_COMPAT_STEP = "Real native MySQL old and new writers"
 
 
 def git(repo, *args):
@@ -36,34 +43,60 @@ def canonical_text_sha256(path: Path) -> str:
 
 
 def verify_compatibility_job(jobs_path: Path, head: str, run: dict) -> dict:
+    """Valida formato efetivo da API GitHub Actions e exige conclusão positiva explícita (P2)."""
     raw = json.loads(jobs_path.read_text(encoding="utf-8"))
-    jobs = raw.get("jobs", raw) if isinstance(raw, dict) else raw
+    if isinstance(raw, dict):
+        jobs = raw.get("jobs")
+        if "total_count" in raw and (not isinstance(raw["total_count"], int) or raw["total_count"] < len(jobs or [])):
+            raise SystemExit("Invalid GitHub Actions jobs response total_count")
+    else:
+        jobs = raw
     if not isinstance(jobs, list):
         raise SystemExit("Invalid jobs evidence payload")
+
     found = [j for j in jobs if isinstance(j, dict) and j.get("name") == "compatibility"]
     if len(found) != 1:
         raise SystemExit("Mandatory compatibility job evidence missing or duplicated")
     job = found[0]
     if (
-        job.get("status") != "completed"
+        not isinstance(job.get("id"), int)
+        or job.get("id") <= 0
+        or job.get("status") != "completed"
         or job.get("conclusion") != "success"
         or job.get("head_sha") != head
         or job.get("run_id") != run["id"]
         or job.get("run_attempt") != run["run_attempt"]
     ):
         raise SystemExit("Compatibility job evidence does not match SHA, run, or attempt")
-    steps = job.get("steps") or []
-    if not steps:
+
+    steps = job.get("steps")
+    if not isinstance(steps, list) or not steps:
         raise SystemExit("Compatibility job evidence contains no executed steps")
+
+    mandatory_step_ok = False
     for step in steps:
-        if step.get("conclusion") in ("failure", "cancelled", "timed_out", "skipped"):
-            raise SystemExit("Compatibility job contains unsuccessful or skipped step")
+        if not isinstance(step, dict):
+            raise SystemExit("Invalid step entry in compatibility job")
+        # P2: exige conclusão positiva explícita — recusa null, "", skipped, neutral, failure, cancelled, timed_out
+        if step.get("status") not in ("completed", None):
+            raise SystemExit(f"Compatibility step not completed: {step.get('name')}")
+        if step.get("conclusion") != "success":
+            raise SystemExit(
+                f"Compatibility step lacks positive success conclusion: {step.get('name')} ({step.get('conclusion')!r})"
+            )
+        if step.get("name") == MANDATORY_COMPAT_STEP:
+            mandatory_step_ok = True
+
+    if not mandatory_step_ok:
+        raise SystemExit(f"Mandatory compatibility step missing or not approved: {MANDATORY_COMPAT_STEP}")
+
     return {
-        "job_id": job.get("id"),
-        "head_sha": job.get("head_sha"),
-        "run_id": job.get("run_id"),
-        "run_attempt": job.get("run_attempt"),
-        "conclusion": job.get("conclusion"),
+        "job_id": job["id"],
+        "head_sha": job["head_sha"],
+        "run_id": job["run_id"],
+        "run_attempt": job["run_attempt"],
+        "conclusion": job["conclusion"],
+        "steps_verified": len(steps),
     }
 
 
@@ -90,24 +123,83 @@ def extract_and_verify_payload(tar_path: Path, dest: Path) -> tuple[str, dict]:
     return pkg_sha, manifest
 
 
+def bootstrap_disposable_schema(payload_dir: Path, php_bin: str, db_env: dict) -> None:
+    """Inicializa schema SQL no banco descartável vazio exclusivamente a partir do payload extraído."""
+    bootstrap_code = r"""
+$host = getenv('DB_HOST'); $port = getenv('DB_PORT') ?: '3306'; $db = getenv('DB_DATABASE');
+$user = getenv('DB_USERNAME'); $pass = getenv('DB_PASSWORD'); $root = $argv[1];
+$pdo = new PDO("mysql:host={$host};port={$port};dbname={$db};charset=utf8mb4", $user, $pass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$tables = $pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN);
+if ($tables !== []) { exit(0); }
+foreach (['001.sql','002.sql','003.sql','004.sql','005-growth.sql','006-balance-and-maintenance.sql','007-recalibracao-ofensiva.sql','008-penalties-balance.sql','009-f01-canonical-telemetry.sql'] as $sql) {
+    $path = $root . '/database/' . $sql;
+    if (!is_file($path)) { fwrite(STDERR, "Missing SQL schema in payload: {$sql}\n"); exit(3); }
+    $pdo->exec(file_get_contents($path));
+}
+if (is_file($root . '/database/seed_balance.php')) {
+    require_once $root . '/database/seed_balance.php';
+    if (function_exists('seed_balance_data')) { seed_balance_data($pdo); }
+}
+"""
+    proc = subprocess.run([php_bin, "-r", bootstrap_code, str(payload_dir)], env=db_env, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise SystemExit(f"Disposable MySQL schema bootstrap failed: {proc.stderr[:400]}")
+
+
 def verify_f05_payload(
     tar_path: Path,
     php_bin: str,
-    oracle_path: Path,
+    supervisor_path: Path,
+    worker_path: Path,
     fixtures_path: Path,
+    aux_manifest_path: Path,
+    aux_root: Path,
 ) -> dict:
-    if not oracle_path.is_file() or canonical_text_sha256(oracle_path) != TRUSTED_F05_ORACLE_SHA256:
-        raise SystemExit("Trusted F05 oracle missing or integrity digest mismatch")
+    # Integridade criptográfica dos 4 artefatos confiáveis antes da execução (P1-02)
+    if not supervisor_path.is_file() or canonical_text_sha256(supervisor_path) != TRUSTED_F05_SUPERVISOR_SHA256:
+        raise SystemExit("Trusted F05 supervisor missing or integrity digest mismatch")
+    if not worker_path.is_file() or canonical_text_sha256(worker_path) != TRUSTED_F05_WORKER_SHA256:
+        raise SystemExit("Trusted F05 worker missing or integrity digest mismatch")
     if not fixtures_path.is_file() or canonical_text_sha256(fixtures_path) != TRUSTED_F05_FIXTURES_SHA256:
         raise SystemExit("Trusted F05 fixtures missing or integrity digest mismatch")
+    if not aux_manifest_path.is_file() or canonical_text_sha256(aux_manifest_path) != TRUSTED_F05_AUX_MANIFEST_SHA256:
+        raise SystemExit("Trusted F05 auxiliary manifest missing or integrity digest mismatch")
+
+    db_host = os.environ.get("DB_HOST", "")
+    db_name = os.environ.get("DB_DATABASE", "")
+    if db_host != "127.0.0.1" or not (
+        db_name == "rumo_compatible_synthetic" or db_name.startswith("rumo10_disposable_")
+    ):
+        raise SystemExit(
+            f"Disposable isolated MySQL database required for mandatory 12-control F05 verification (got host={db_host!r}, db={db_name!r})"
+        )
+
+    # Ambiente estritamente sanitizado para o supervisor (sem GH_TOKEN / GITHUB_TOKEN / credenciais externas)
+    sup_env = {}
+    for k in ("PATH", "Path", "SYSTEMROOT", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP",
+              "DB_HOST", "DB_PORT", "DB_DATABASE", "DB_USERNAME", "DB_PASSWORD"):
+        if k in os.environ:
+            sup_env[k] = os.environ[k]
 
     with tempfile.TemporaryDirectory(prefix="r10-f05-verify-") as tmp:
         payload_dir = Path(tmp) / "payload"
         payload_dir.mkdir(parents=True, exist_ok=True)
         pkg_sha_before, manifest = extract_and_verify_payload(tar_path, payload_dir)
 
+        bootstrap_disposable_schema(payload_dir, php_bin, sup_env)
+
         proc = subprocess.run(
-            [php_bin, str(oracle_path), "--target", str(payload_dir), "--fixtures", str(fixtures_path)],
+            [
+                php_bin,
+                str(supervisor_path),
+                "--target", str(payload_dir),
+                "--worker", str(worker_path),
+                "--fixtures", str(fixtures_path),
+                "--aux-manifest", str(aux_manifest_path),
+                "--aux-root", str(aux_root),
+                "--mysql",
+            ],
+            env=sup_env,
             capture_output=True,
             text=True,
             check=False,
@@ -115,16 +207,22 @@ def verify_f05_payload(
         try:
             report = json.loads(proc.stdout)
         except Exception as exc:
-            raise SystemExit(f"F05 oracle returned non-JSON output (exit {proc.returncode}): {proc.stderr[:400]}") from exc
+            raise SystemExit(
+                f"F05 supervisor returned non-JSON output (exit {proc.returncode}): {proc.stderr[:400]}"
+            ) from exc
 
         if (
             proc.returncode != 0
             or report.get("ok") is not True
+            or report.get("supervisor_isolated") is not True
+            or report.get("mysql_verified") is not True
             or report.get("contract") != F05_CONTRACT
-            or report.get("oracle_sha256") != TRUSTED_F05_ORACLE_SHA256
+            or report.get("supervisor_sha256") != TRUSTED_F05_SUPERVISOR_SHA256
+            or report.get("worker_sha256") != TRUSTED_F05_WORKER_SHA256
             or report.get("fixtures_sha256") != TRUSTED_F05_FIXTURES_SHA256
-            or int(report.get("checks_passed", 0)) < 9
-            or report.get("checks_passed") != report.get("checks_total")
+            or report.get("aux_manifest_sha256") != TRUSTED_F05_AUX_MANIFEST_SHA256
+            or int(report.get("checks_passed", 0)) != 12
+            or int(report.get("checks_total", 0)) != 12
         ):
             raise SystemExit(
                 f"F05 behavioral verification failed: {report.get('error') or report.get('failures')}"
@@ -136,20 +234,17 @@ def verify_f05_payload(
 
         return {
             "contract": F05_CONTRACT,
-            "oracle_sha256": TRUSTED_F05_ORACLE_SHA256,
+            "supervisor_isolated": True,
+            "mysql_verified": True,
+            "supervisor_sha256": TRUSTED_F05_SUPERVISOR_SHA256,
+            "worker_sha256": TRUSTED_F05_WORKER_SHA256,
             "fixtures_sha256": TRUSTED_F05_FIXTURES_SHA256,
+            "aux_manifest_sha256": TRUSTED_F05_AUX_MANIFEST_SHA256,
             "package_sha256": pkg_sha_after,
             "runtime_file_count": len(manifest.get("files", {})),
             "checks_passed": report["checks_passed"],
             "checks_total": report["checks_total"],
         }
-
-
-def cleanup_artifacts(out_dir: Path) -> None:
-    for name in ("release.tar.gz", "candidate.json"):
-        p = out_dir / name
-        if p.exists():
-            p.unlink()
 
 
 def main():
@@ -161,9 +256,16 @@ def main():
     parser.add_argument("--jobs", type=Path, default=None)
     parser.add_argument("--require-f05-contract", action="store_true")
     parser.add_argument("--php-bin", default=os.environ.get("PHP_BIN", "php"))
-    parser.add_argument("--oracle", type=Path, default=None)
+    parser.add_argument("--supervisor", type=Path, default=None)
+    parser.add_argument("--worker", type=Path, default=None)
     parser.add_argument("--fixtures", type=Path, default=None)
+    parser.add_argument("--aux-manifest", type=Path, default=None)
+    parser.add_argument("--aux-root", type=Path, default=None)
     args = parser.parse_args()
+
+    # P2: saída exclusiva por tentativa — nunca sobrescreve nem apaga artefatos pré-existentes de outra execução
+    if args.out.exists() and any((args.out / name).exists() for name in ("release.tar.gz", "candidate.json")):
+        raise SystemExit("Refusing to overwrite pre-existing output artifacts in output directory")
 
     run = json.loads(args.run.read_text(encoding="utf-8"))
     head = os.environ["GITHUB_SHA"]
@@ -208,55 +310,73 @@ def main():
     if len(inventory) != len(set(inventory)) or set(inventory) != runtime:
         raise SystemExit("Unregistered runtime path change")
 
-    data_contracts = [V3_CONTRACT]
-    metadata = {
-        "repository": REPOSITORY,
-        "workflow_id": run["workflow_id"],
-        "run_id": run["id"],
-        "run_number": run["run_number"],
-        "run_attempt": run["run_attempt"],
-        "data_contracts": data_contracts,
-    }
-    envelope = produce(args.repo, source, "rumo10", metadata, args.out, functional_reference=reference)
-    tar_path = args.out / "release.tar.gz"
-
-    f05_proof = None
-    if not args.recovery and args.require_f05_contract:
-        trusted_root = Path(__file__).resolve().parents[1]
-        oracle_path = args.oracle or (trusted_root / "tests" / "f05-writer-oracle.php")
-        fixtures_path = args.fixtures or (trusted_root / "tests" / "f05-saves.json")
-        try:
-            f05_proof = verify_f05_payload(tar_path, args.php_bin, oracle_path, fixtures_path)
-        except BaseException:
-            cleanup_artifacts(args.out)
-            raise
-        if f05_proof["package_sha256"] != envelope["package_sha256"]:
-            cleanup_artifacts(args.out)
-            raise SystemExit("Sealed package digest differs from F05 verified payload")
-        envelope["data_contracts"] = [V3_CONTRACT, F05_CONTRACT]
-        envelope["f05_contract_proof"] = {
-            **f05_proof,
-            "commit": head,
+    # P2: staging exclusivo da tentativa — só promove para args.out após 100% de aprovação
+    attempt_stage = Path(tempfile.mkdtemp(prefix=f"r10-attempt-{run['id']}-{run['run_attempt']}-{secrets.token_hex(4)}-"))
+    stage_out = attempt_stage / "sealed"
+    try:
+        data_contracts = [V3_CONTRACT]
+        metadata = {
+            "repository": REPOSITORY,
+            "workflow_id": run["workflow_id"],
             "run_id": run["id"],
+            "run_number": run["run_number"],
             "run_attempt": run["run_attempt"],
-            "compatibility_job": compat_proof,
+            "data_contracts": data_contracts,
         }
+        envelope = produce(args.repo, source, "rumo10", metadata, stage_out, functional_reference=reference)
+        tar_path = stage_out / "release.tar.gz"
 
-    envelope.update(commit=head, source_commit=source, release_channel="recovery-v8" if args.recovery else "main")
-    if not args.recovery:
-        envelope["required_migrations"] = ["009"]
-    (args.out / "candidate.json").write_text(json.dumps(envelope, indent=2) + "\n", encoding="utf-8")
-    print(
-        json.dumps(
-            {
+        if not args.recovery and args.require_f05_contract:
+            trusted_root = Path(__file__).resolve().parents[1]
+            supervisor_path = args.supervisor or (trusted_root / "tests" / "f05-oracle-supervisor.php")
+            worker_path = args.worker or (trusted_root / "tests" / "f05-oracle-worker.php")
+            fixtures_path = args.fixtures or (trusted_root / "tests" / "f05-saves.json")
+            aux_manifest_path = args.aux_manifest or (trusted_root / "tests" / "f05-aux-manifest.json")
+            aux_root = args.aux_root or args.repo
+
+            f05_proof = verify_f05_payload(
+                tar_path,
+                args.php_bin,
+                supervisor_path,
+                worker_path,
+                fixtures_path,
+                aux_manifest_path,
+                aux_root,
+            )
+            if f05_proof["package_sha256"] != envelope["package_sha256"]:
+                raise SystemExit("Sealed package digest differs from F05 verified payload")
+            envelope["data_contracts"] = [V3_CONTRACT, F05_CONTRACT]
+            envelope["f05_contract_proof"] = {
+                **f05_proof,
                 "commit": head,
-                "source": source,
-                "functional_commit": reference,
-                "data_contracts": envelope["data_contracts"],
-                "sha256": file_sha256(tar_path),
+                "run_id": run["id"],
+                "run_attempt": run["run_attempt"],
+                "compatibility_job": compat_proof,
             }
+
+        envelope.update(commit=head, source_commit=source, release_channel="recovery-v8" if args.recovery else "main")
+        if not args.recovery:
+            envelope["required_migrations"] = ["009"]
+        (stage_out / "candidate.json").write_text(json.dumps(envelope, indent=2) + "\n", encoding="utf-8")
+
+        # Promoção atômica para a área de saída exclusiva somente após aprovação integral
+        args.out.mkdir(mode=0o700, parents=True, exist_ok=True)
+        shutil.move(str(tar_path), str(args.out / "release.tar.gz"))
+        shutil.move(str(stage_out / "candidate.json"), str(args.out / "candidate.json"))
+
+        print(
+            json.dumps(
+                {
+                    "commit": head,
+                    "source": source,
+                    "functional_commit": reference,
+                    "data_contracts": envelope["data_contracts"],
+                    "sha256": file_sha256(args.out / "release.tar.gz"),
+                }
+            )
         )
-    )
+    finally:
+        shutil.rmtree(attempt_stage, ignore_errors=True)
 
 
 if __name__ == "__main__":

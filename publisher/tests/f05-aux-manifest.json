@@ -1,0 +1,9 @@
+{
+  "schema": "rumo10-f05-aux-manifest-v1",
+  "purpose": "Auxiliary read-only reference files required for isolated F05 behavioral MySQL verification; never packaged into production runtime.",
+  "files": {
+    "database/player-catalog.json": "ba4ee14aab0e36ff637e347b9e738666f881fdd697a9133d986a9981e8ba94a3",
+    "database/rosters/23c0cb3891267f3fcfd5.json": "da486015e731c7e8805898079c49be48de992a69e6f47d8cc27596bcb7aadcdb"
+  }
+}
+
