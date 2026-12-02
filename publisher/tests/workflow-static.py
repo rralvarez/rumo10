@@ -31,7 +31,7 @@ print('PASS main PR/push separation and distinct manual recovery workflow')
 # change needs a separately authorized policy update, even if ordinary CI passes.
 main_pins = {
     'cron-poc-artifact.yml': 'c792e11fa54bc14827518cc31fa98191a7afa1dde855b1cc0f647137a4ae25fd',
-    'production-consolidated.yml': 'f810a72bba7927d21f157306b81b3f746879e19b0c1e68af1b98766dc3707a52',
+    'production-consolidated.yml': '9113b070432b0f921b3f35ec86f39e2597d4afa362b773eb5886e653eedad197',
     'production-recovery-v8.yml': '97178fc030a4cdd75dc0799e884eab5e6ad6d0eb6adf28e93a2246f9711728c6',
     'release62-selective-entry.yml': 'bf34121bbdf85673d000f208bd2256d2b36ae3edd95fa1cbcfea3c355bd2551b',
 }
@@ -43,7 +43,8 @@ for name, expected in main_pins.items():
         content = (r.parent / path).read_bytes().replace(b'\r\n', b'\n')
     observed = hashlib.sha256(content).hexdigest()
     assert observed == expected, f'{path}: tracked-main fence pin differs; expected {expected}, got {observed}'
-assert 'ref: bb654298f52df1e18cc2cef908b545981fad1e9b' in normal
+assert 'ref: b550d7fa40787d7712adc3cbd2698d98eba407de' in normal
+assert '--jobs /tmp/jobs.json --require-f05-contract' in normal
 print('PASS tracked-main workflow pins and trusted producer reference')
 
 # Run the same runtime-path registration check the trusted producer runs

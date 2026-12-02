@@ -109,9 +109,13 @@ jobs:
           path: source
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: bb654298f52df1e18cc2cef908b545981fad1e9b
+          ref: b550d7fa40787d7712adc3cbd2698d98eba407de
           persist-credentials: false
           path: trusted
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
+        with:
+          php-version: '8.4'
+          extensions: mbstring, pdo_mysql
       - name: Obtain exact completed run metadata
         env:
           GH_TOKEN: ${{ github.token }}
@@ -120,7 +124,8 @@ jobs:
           gh api "repos/rralvarez/rumo10/commits/$GITHUB_SHA/pulls?per_page=100" |
             jq -e --arg sha "$GITHUB_SHA" '[.[] | select(.base.repo.full_name == "rralvarez/rumo10" and .base.ref == "main" and .state == "closed" and .merged_at != null and .merge_commit_sha == $sha)] | length == 1'
           gh api repos/rralvarez/rumo10/actions/runs/"$GITHUB_RUN_ID" > /tmp/run.json
-      - run: python trusted/publisher/bin/main-release.py source /tmp/run.json /tmp/sealed
+          gh api "repos/rralvarez/rumo10/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" > /tmp/jobs.json
+      - run: python trusted/publisher/bin/main-release.py source /tmp/run.json /tmp/sealed --jobs /tmp/jobs.json --require-f05-contract
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: release-rumo10-${{ github.sha }}
