@@ -129,9 +129,9 @@ def bootstrap_disposable_schema(payload_dir: Path, php_bin: str, db_env: dict) -
 $host = getenv('DB_HOST'); $port = getenv('DB_PORT') ?: '3306'; $db = getenv('DB_DATABASE');
 $user = getenv('DB_USERNAME'); $pass = getenv('DB_PASSWORD'); $root = $argv[1];
 $pdo = new PDO("mysql:host={$host};port={$port};dbname={$db};charset=utf8mb4", $user, $pass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
-$tables = $pdo->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN);
-if ($tables !== []) { exit(0); }
-foreach (['001.sql','002.sql','003.sql','004.sql','005-growth.sql','006-balance-and-maintenance.sql','007-recalibracao-ofensiva.sql','008-penalties-balance.sql','009-f01-canonical-telemetry.sql'] as $sql) {
+$has009 = $pdo->query("SHOW TABLES LIKE 'rumo10_f01_respostas'")->fetchColumn();
+if ($has009 !== false) { exit(0); }
+foreach (['001.sql','002.sql','003.sql','004.sql','005-growth.sql','006-balance-and-maintenance.sql'] as $sql) {
     $path = $root . '/database/' . $sql;
     if (!is_file($path)) { fwrite(STDERR, "Missing SQL schema in payload: {$sql}\n"); exit(3); }
     $pdo->exec(file_get_contents($path));
@@ -140,10 +140,15 @@ if (is_file($root . '/database/seed_balance.php')) {
     require_once $root . '/database/seed_balance.php';
     if (function_exists('seed_balance_data')) { seed_balance_data($pdo); }
 }
+foreach (['007-recalibracao-ofensiva.sql','008-penalties-balance.sql','009-f01-canonical-telemetry.sql'] as $sql) {
+    $path = $root . '/database/' . $sql;
+    if (!is_file($path)) { fwrite(STDERR, "Missing SQL schema in payload: {$sql}\n"); exit(3); }
+    $pdo->exec(file_get_contents($path));
+}
 """
     proc = subprocess.run([php_bin, "-r", bootstrap_code, str(payload_dir)], env=db_env, capture_output=True, text=True)
     if proc.returncode != 0:
-        raise SystemExit(f"Disposable MySQL schema bootstrap failed: {proc.stderr[:400]}")
+        raise SystemExit(f"Disposable MySQL schema bootstrap failed: {(proc.stderr or proc.stdout)[:400]}")
 
 
 def verify_f05_payload(
