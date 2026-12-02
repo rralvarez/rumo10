@@ -370,4 +370,3 @@ try {
         'error' => $e::class . ': ' . $e->getMessage(),
     ], 2);
 }
-

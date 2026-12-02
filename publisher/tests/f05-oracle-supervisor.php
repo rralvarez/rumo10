@@ -651,4 +651,3 @@ echo json_encode([
 ], JSON_THROW_ON_ERROR | JSON_PRETTY_PRINT) . "\n";
 
 exit($ok ? 0 : 2);
-
