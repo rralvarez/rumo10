@@ -1,0 +1,149 @@
+{
+  "schema": "rumo10-f05-fixtures-v1",
+  "contract": "rumo10-discipline-f05-v1",
+  "fixtures": {
+    "multiplicity_same_minute": {
+      "club": "Club A",
+      "match": {
+        "home": "Club A",
+        "away": "Club B",
+        "home_overall": 70,
+        "away_overall": 70,
+        "minute": 35,
+        "entry": 0,
+        "exit": 90,
+        "status": "em_andamento",
+        "participation_state": "SENT_OFF",
+        "exited_minute": 35,
+        "exit_reason": "sent_off",
+        "red_card_minute": 35,
+        "team_reduced": true,
+        "expulsion_on_field": true,
+        "protagonist_side": "home",
+        "balance_version": 3,
+        "expected_goals": { "hg": 1.5, "ag": 1.5 },
+        "player_attack_share": 0.5,
+        "stats": {
+          "minutes": 35,
+          "goals": 0,
+          "assists": 0,
+          "passes": 10,
+          "completed": 8,
+          "shots": 1,
+          "tackles": 2,
+          "fouls": 2,
+          "cards": 1,
+          "yellow_cards": 0,
+          "red_cards": 1,
+          "direct_red": 1,
+          "second_yellow": 0,
+          "rating": 5.5
+        },
+        "disciplinary_events": [
+          {
+            "id": "ev:home:teammate:35:min:35:home:r:H1",
+            "occurrence_key": "min:35:home:r:H1",
+            "minute": 35,
+            "side": "home",
+            "actor": "teammate",
+            "actor_slot": "H1",
+            "source": "collective_segment",
+            "infraction_type": "team_expulsion",
+            "card": "direct_red",
+            "expulsion_subtype": "direct_red",
+            "participation_state": null,
+            "on_field": true,
+            "is_foul": true
+          },
+          {
+            "id": "ev:away:opponent:35:min:35:away:r:A1",
+            "occurrence_key": "min:35:away:r:A1",
+            "minute": 35,
+            "side": "away",
+            "actor": "opponent",
+            "actor_slot": "A1",
+            "source": "collective_segment",
+            "infraction_type": "team_expulsion",
+            "card": "direct_red",
+            "expulsion_subtype": "direct_red",
+            "participation_state": null,
+            "on_field": true,
+            "is_foul": true
+          }
+        ],
+        "log": []
+      }
+    },
+    "legacy_single_yellow": {
+      "club": "Club A",
+      "match": {
+        "home": "Club A",
+        "away": "Club B",
+        "minute": 55,
+        "entry": 0,
+        "exit": 90,
+        "status": "em_andamento",
+        "participation_state": "ON_FIELD",
+        "stats": {
+          "minutes": 55,
+          "goals": 0,
+          "assists": 0,
+          "passes": 15,
+          "completed": 12,
+          "shots": 0,
+          "tackles": 3,
+          "fouls": 2,
+          "cards": 1,
+          "rating": 6.5
+        },
+        "log": []
+      }
+    },
+    "causal_conflict": {
+      "club": "Club A",
+      "match": {
+        "home": "Club A",
+        "away": "Club B",
+        "minute": 60,
+        "entry": 0,
+        "exit": 60,
+        "status": "em_andamento",
+        "participation_state": "SUBSTITUTED_OUT",
+        "exited_minute": 60,
+        "exit_reason": "substituted",
+        "team_reduced": true,
+        "red_card_minute": 60,
+        "stats": {
+          "minutes": 60,
+          "fouls": 1,
+          "cards": 1,
+          "red_cards": 1
+        },
+        "log": []
+      }
+    },
+    "unspecified_expulsion": {
+      "club": "Club A",
+      "match": {
+        "home": "Club A",
+        "away": "Club B",
+        "minute": 40,
+        "entry": 0,
+        "exit": 40,
+        "status": "em_andamento",
+        "participation_state": "SENT_OFF",
+        "exited_minute": 40,
+        "exit_reason": "sent_off",
+        "team_reduced": true,
+        "red_card_minute": 40,
+        "stats": {
+          "minutes": 40,
+          "fouls": 1,
+          "cards": 1,
+          "red_cards": 1
+        },
+        "log": []
+      }
+    }
+  }
+}

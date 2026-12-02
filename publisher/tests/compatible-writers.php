@@ -184,6 +184,24 @@ ck(($incompatible['error_class']===InvalidArgumentException::class && $incompati
     diagnostic($incompatible['exit_code'],$incompatible));
 ck(snapshot($db,$next['id'])===$state,'rejected old writer leaves pending penalty save unchanged');
 
+// Contrato F05 (rumo10-discipline-f05-v1): verificação comportamental completa em MySQL 8.0 nativo
+$f05Oracle = __DIR__ . '/f05-writer-oracle.php';
+$f05Fixtures = __DIR__ . '/f05-saves.json';
+[$f05Code, $f05Result] = runFixtureProcess(
+    [PHP_BINARY, $f05Oracle, '--target', $root, '--fixtures', $f05Fixtures, '--mysql'],
+    'F05 behavioral contract / native MySQL'
+);
+ck(
+    $f05Code === 0
+    && ($f05Result['ok'] ?? false) === true
+    && ($f05Result['contract'] ?? '') === 'rumo10-discipline-f05-v1'
+    && ($f05Result['mysql_verified'] ?? false) === true
+    && (int)($f05Result['checks_passed'] ?? 0) === 12
+    && (int)($f05Result['checks_total'] ?? 0) === 12,
+    'F05 behavioral oracle approved all 12 controls in native MySQL'
+);
+
 echo json_encode(['passed'=>count($checks),'checks'=>$checks,'contract'=>'rumo10-development-v3',
+    'contracts'=>['rumo10-development-v3','rumo10-discipline-f05-v1'],
     'existing_schema_unchanged'=>true,'requires_forward_recovery_for_penalty_states'=>true,
-    'negative_without_009'=>$missing],JSON_THROW_ON_ERROR|JSON_PRETTY_PRINT);
+    'negative_without_009'=>$missing,'f05_oracle'=>$f05Result],JSON_THROW_ON_ERROR|JSON_PRETTY_PRINT);
