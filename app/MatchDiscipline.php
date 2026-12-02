@@ -41,12 +41,74 @@ final class MatchDiscipline {
     }
 
     /**
+     * Infere estritamente os cartões individuais comprovados do protagonista a partir de stats e classifyExpulsion(),
+     * sem assumir que stats['cards'] equivale a amarelos em expulsões diretas ou de subtipo desconhecido.
+     *
+     * @return array{yellow:int,red:int,yellow_unknown:bool,conflict:bool}
+     */
+    public static function inferProvenProtagonistCards(array $m): array {
+        $st = is_array($m['stats'] ?? null) ? $m['stats'] : [];
+        $expClass = self::classifyExpulsion($m);
+        $isConflict = ($expClass['outcome'] === 'conflict');
+        $pRed = (!$isConflict && ($expClass['outcome'] !== 'none' || (int)($st['red_cards'] ?? 0) > 0)) ? 1 : 0;
+
+        $pYellow = 0;
+        $yellowUnknown = false;
+        if (array_key_exists('yellow_cards', $st) && is_numeric($st['yellow_cards'])) {
+            $pYellow = max(0, (int)$st['yellow_cards']);
+        } elseif ((int)($st['second_yellow'] ?? 0) > 0 || $expClass['outcome'] === 'second_yellow') {
+            $pYellow = 2;
+        } elseif ($pRed === 0 && !$isConflict) {
+            // Sem expulsão: cards representa advertências amarelas comprovadas (ex.: save legado com cards=1)
+            $pYellow = max(0, (int)($st['cards'] ?? 0));
+        } elseif ($expClass['outcome'] === 'direct_red' && isset($st['cards']) && is_numeric($st['cards'])) {
+            // Vermelho direto em save legado: cards = yellow_cards + 1 -> amarelos prévios = max(0, cards - 1)
+            $pYellow = max(0, (int)$st['cards'] - 1);
+        } else {
+            // Subtipo desconhecido ou conflito com apenas cards legado: preservar incerteza sem inventar amarelos
+            $yellowUnknown = ((int)($st['cards'] ?? 0) > 0);
+        }
+
+        return [
+            'yellow' => $pYellow,
+            'red' => $pRed,
+            'yellow_unknown' => $yellowUnknown,
+            'conflict' => $isConflict,
+        ];
+    }
+
+    /**
+     * Reconcilia stats individuais do protagonista antes de aplicar nova sanção (F05-AUD-04-01),
+     * garantindo que save legado com cards=1 (sem yellow_cards) reconheça a advertência prévia.
+     *
+     * @return array{yellow:int,red:int,yellow_unknown:bool,conflict:bool}
+     */
+    public static function reconcileIndividualStats(array &$m): array {
+        $inferred = self::inferProvenProtagonistCards($m);
+        if (!isset($m['stats']) || !is_array($m['stats'])) {
+            $m['stats'] = Schedule::stats();
+        }
+        $st = &$m['stats'];
+        if (!array_key_exists('yellow_cards', $st) && !$inferred['yellow_unknown'] && !$inferred['conflict']) {
+            $st['yellow_cards'] = $inferred['yellow'];
+        }
+        if (!array_key_exists('red_cards', $st) && !$inferred['conflict']) {
+            $st['red_cards'] = $inferred['red'];
+        }
+        unset($st);
+        return $inferred;
+    }
+
+    /**
      * Captura baseline disciplinar pré-existente de saves legados em andamento antes de criar disciplinary_events,
      * preservando cartões/expulsões/agregados anteriores sem fabricar eventos históricos.
-     * R4: nunca assume que stats['cards'] equivale a amarelos quando há expulsão direta ou subtipo desconhecido;
-     * reconcilia agregados coletivos inferiores aos cartões comprovados do protagonista e sinaliza inconsistência.
+     * R4 / F05-AUD-04-01 / F05-AUD-05-01: reconcilia cartões comprovados do protagonista e grava protagonist_side
+     * para permitir reconciliação bidirecional com writers anteriores sem duplicação.
      */
     public static function ensureLedgerInitialized(array &$m, ?array $g = null): void {
+        if ($g !== null && !empty($g['club']) && empty($m['protagonist_side'])) {
+            $m['protagonist_side'] = self::protagonistSide($g, $m);
+        }
         if (isset($m['disciplinary_events']) && is_array($m['disciplinary_events'])) {
             return;
         }
@@ -56,39 +118,20 @@ final class MatchDiscipline {
                 $baseline[$k] = max(0, (int)$m[$k]);
             }
         }
-        // Reconcilia cartões comprovados do protagonista sem assumir cards === yellow_cards em expulsões legadas
-        if ($g !== null && !empty($g['club'])) {
-            $ownSide = self::protagonistSide($g, $m);
-            $st = is_array($m['stats'] ?? null) ? $m['stats'] : [];
-            $expClass = self::classifyExpulsion($m);
-            $isConflict = ($expClass['outcome'] === 'conflict');
-            $pRed = (!$isConflict && ($expClass['outcome'] !== 'none' || (int)($st['red_cards'] ?? 0) > 0)) ? 1 : 0;
+        $ownSide = (string)($m['protagonist_side'] ?? (($g !== null && !empty($g['club'])) ? self::protagonistSide($g, $m) : ''));
+        if ($ownSide !== '') {
+            $inferred = self::inferProvenProtagonistCards($m);
+            $pYellow = $inferred['yellow'];
+            $pRed = $inferred['red'];
 
-            $pYellow = 0;
-            $yellowUnknown = false;
-            if (array_key_exists('yellow_cards', $st) && is_numeric($st['yellow_cards'])) {
-                $pYellow = max(0, (int)$st['yellow_cards']);
-            } elseif ((int)($st['second_yellow'] ?? 0) > 0 || $expClass['outcome'] === 'second_yellow') {
-                $pYellow = 2;
-            } elseif ($pRed === 0 && !$isConflict) {
-                // Sem expulsão: cards representa advertências amarelas comprovadas
-                $pYellow = max(0, (int)($st['cards'] ?? 0));
-            } elseif ($expClass['outcome'] === 'direct_red' && isset($st['cards']) && is_numeric($st['cards'])) {
-                // Vermelho direto em save legado: cards = yellow_cards + 1 -> amarelos comprovados = max(0, cards - 1)
-                $pYellow = max(0, (int)$st['cards'] - 1);
-            } else {
-                // Subtipo desconhecido ou conflito com apenas cards legado: não inventar amarelos
-                $yellowUnknown = ((int)($st['cards'] ?? 0) > 0);
-            }
-
-            if ($isConflict) {
+            if ($inferred['conflict']) {
                 $baseline['legacy_conflict'] = true;
             }
-            if ($yellowUnknown) {
+            if ($inferred['yellow_unknown']) {
                 $baseline['legacy_yellow_unknown'] = true;
             }
-
             if ($pYellow > 0) {
+                $baseline['protagonist_yellow'] = $pYellow;
                 if (array_key_exists($ownSide . '_yellow', $baseline) && $baseline[$ownSide . '_yellow'] < $pYellow) {
                     $baseline['inconsistent_legacy_aggregate'] = true;
                     $baseline[$ownSide . '_yellow'] = $pYellow;
@@ -97,6 +140,7 @@ final class MatchDiscipline {
                 }
             }
             if ($pRed > 0) {
+                $baseline['protagonist_red'] = $pRed;
                 if (array_key_exists($ownSide . '_red', $baseline) && $baseline[$ownSide . '_red'] < $pRed) {
                     $baseline['inconsistent_legacy_aggregate'] = true;
                     $baseline[$ownSide . '_red'] = $pRed;
@@ -138,18 +182,22 @@ final class MatchDiscipline {
             }
         }
         $m['disciplinary_events'][] = $event;
-        self::syncCollectiveCounters($m);
+        self::syncCollectiveCounters($m, $g);
         return ['recorded' => true, 'event' => $event];
     }
 
     /**
      * Recalcula os contadores coletivos canônicos (home_yellow, away_yellow, home_red, away_red)
-     * e minutos de expulsão em campo a partir de legacy_discipline_baseline + disciplinary_events,
-     * sem duplicação e sem descartar dados legados pré-existentes.
+     * e minutos de expulsão em campo a partir de legacy_discipline_baseline + disciplinary_events
+     * + eventuais mutações legítimas realizadas por um writer anterior em stats/team_reduced (F05-AUD-05-01),
+     * sem duplicação e sem fabricar eventos históricos.
      */
-    public static function syncCollectiveCounters(array &$m): void {
+    public static function syncCollectiveCounters(array &$m, ?array $g = null): void {
         if (!isset($m['disciplinary_events']) || !is_array($m['disciplinary_events'])) {
             return;
+        }
+        if ($g !== null && !empty($g['club']) && empty($m['protagonist_side'])) {
+            $m['protagonist_side'] = self::protagonistSide($g, $m);
         }
         $base = is_array($m['legacy_discipline_baseline'] ?? null) ? $m['legacy_discipline_baseline'] : [];
         $counts = [
@@ -163,6 +211,10 @@ final class MatchDiscipline {
             $lSide = (($base['legacy_on_field_red']['side'] ?? 'home') === 'away') ? 'away' : 'home';
             $onFieldRedMinutes[$lSide][] = max(0, (int)($base['legacy_on_field_red']['minute'] ?? 0));
         }
+        $accountedProtagY = (int)($base['protagonist_yellow'] ?? 0);
+        $accountedProtagR = (int)($base['protagonist_red'] ?? 0);
+        $hasProtagStructuredOnFieldRed = false;
+
         $seenEventIds = [];
         foreach ($m['disciplinary_events'] as $ev) {
             if (!is_array($ev)) {
@@ -176,22 +228,49 @@ final class MatchDiscipline {
                 $seenEventIds[$eid] = true;
             }
             $side = ($ev['side'] ?? 'home') === 'away' ? 'away' : 'home';
+            $actor = (string)($ev['actor'] ?? '');
             $card = $ev['card'] ?? null;
             if ($card === 'yellow') {
                 $counts[$side . '_yellow']++;
+                if ($actor === 'protagonist') $accountedProtagY++;
             } elseif ($card === 'second_yellow') {
                 $counts[$side . '_yellow']++;
                 $counts[$side . '_red']++;
+                if ($actor === 'protagonist') { $accountedProtagY++; $accountedProtagR++; }
                 if (!empty($ev['on_field'])) {
                     $onFieldRedMinutes[$side][] = max(0, (int)($ev['minute'] ?? 0));
+                    if ($actor === 'protagonist') $hasProtagStructuredOnFieldRed = true;
                 }
             } elseif ($card === 'direct_red') {
                 $counts[$side . '_red']++;
+                if ($actor === 'protagonist') $accountedProtagR++;
                 if (!empty($ev['on_field'])) {
                     $onFieldRedMinutes[$side][] = max(0, (int)($ev['minute'] ?? 0));
+                    if ($actor === 'protagonist') $hasProtagStructuredOnFieldRed = true;
                 }
             }
         }
+
+        // F05-AUD-05-01: reconcilia alterações disciplinares feitas por writer anterior (sem disciplinary_events)
+        $ownSide = (string)($m['protagonist_side'] ?? (($g !== null && !empty($g['club'])) ? self::protagonistSide($g, $m) : ''));
+        if ($ownSide !== '') {
+            $proven = self::inferProvenProtagonistCards($m);
+            $extDeltaY = max(0, $proven['yellow'] - $accountedProtagY);
+            $extDeltaR = max(0, $proven['red'] - $accountedProtagR);
+            if ($extDeltaY > 0) {
+                $counts[$ownSide . '_yellow'] += $extDeltaY;
+            }
+            if ($extDeltaR > 0) {
+                $counts[$ownSide . '_red'] += $extDeltaR;
+            }
+            if (!$hasProtagStructuredOnFieldRed && !empty($m['team_reduced']) && ($m['expulsion_on_field'] ?? null) !== false) {
+                $extRedMin = max(0, (int)($m['red_card_minute'] ?? 0));
+                if (!in_array($extRedMin, $onFieldRedMinutes[$ownSide], true)) {
+                    $onFieldRedMinutes[$ownSide][] = $extRedMin;
+                }
+            }
+        }
+
         sort($onFieldRedMinutes['home']);
         sort($onFieldRedMinutes['away']);
         $m['home_yellow'] = $counts['home_yellow'];
@@ -257,18 +336,16 @@ final class MatchDiscipline {
             return;
         }
         if (isset($m['disciplinary_events']) && is_array($m['disciplinary_events'])) {
-            self::syncCollectiveCounters($m);
+            self::syncCollectiveCounters($m, $g);
             $m['collective_cards_finalized'] = true;
             return;
         }
         // Fallback para partidas sem disciplinary_events (ex.: encerramento sintético/legado)
         if (!empty($g['official'])) {
             $side = self::protagonistSide($g, $m);
-            $stPlayed = $m['stats'] ?? [];
-            $playerYellows = array_key_exists('yellow_cards', $stPlayed)
-                ? (int)$stPlayed['yellow_cards']
-                : (int)($stPlayed['cards'] ?? 0);
-            $playerRed = MatchParticipation::isSentOff($m) ? 1 : 0;
+            $inferred = self::inferProvenProtagonistCards($m);
+            $playerYellows = $inferred['yellow'];
+            $playerRed = $inferred['red'];
             $m['home_yellow'] = (int)($m['home_yellow'] ?? 0);
             $m['away_yellow'] = (int)($m['away_yellow'] ?? 0);
             $m['home_red'] = (int)($m['home_red'] ?? 0);
@@ -528,7 +605,7 @@ final class MatchDiscipline {
                 unset($stateRef);
             }
         }
-        self::syncCollectiveCounters($m);
+        self::syncCollectiveCounters($m, $g);
     }
 
     /**
@@ -584,8 +661,9 @@ final class MatchDiscipline {
         if (!in_array($state, [MatchParticipation::STATE_ON_BENCH, MatchParticipation::STATE_SUBSTITUTED_OUT], true)) {
             return ['card' => null, 'text' => ''];
         }
-        // B01: captura baseline legada antes de incrementar stats para não duplicar o evento atual na baseline
+        // B01 / F05-AUD-04-01: captura baseline legada e reconcilia stats individuais comprovadas antes de mutar
         self::ensureLedgerInitialized($m, $g);
+        self::reconcileIndividualStats($m);
 
         $st = &$m['stats'];
         $st['yellow_cards'] = (int)($st['yellow_cards'] ?? 0);
@@ -703,8 +781,9 @@ final class MatchDiscipline {
             }
         }
 
-        // B01: captura baseline legada antes de incrementar stats para não duplicar o evento atual na baseline
+        // B01 / F05-AUD-04-01: captura baseline legada e reconcilia stats individuais comprovadas antes de mutar
         self::ensureLedgerInitialized($m, $g);
+        self::reconcileIndividualStats($m);
 
         $st = &$m['stats'];
         $st['yellow_cards'] = (int)($st['yellow_cards'] ?? 0);
