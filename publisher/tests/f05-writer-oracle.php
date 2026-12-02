@@ -16,7 +16,7 @@ declare(strict_types=1);
  *   2 = falha comportamental, estrutural ou de compatibilidade F05
  */
 
-$opts = getopt('', ['target:', 'fixtures::', 'mysql']);
+$opts = getopt('', ['target:', 'fixtures:', 'mysql']);
 $target = isset($opts['target']) ? realpath((string)$opts['target']) : false;
 $fixturesPath = isset($opts['fixtures'])
     ? realpath((string)$opts['fixtures'])
