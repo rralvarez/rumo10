@@ -21,11 +21,11 @@ V8_BUILD = "baeec12bc0153980e4fdce31d897343ed753214d"
 V3_CONTRACT = "rumo10-development-v3"
 F05_CONTRACT = "rumo10-discipline-f05-v1"
 
-# Digests canônicos (LF) pinados no produtor confiável (P1-01 / P1-02)
-TRUSTED_F05_SUPERVISOR_SHA256 = "99f0a594194c443fff3d6bb7deebbe1eb6e853331dd247c32049e9300274b563"
-TRUSTED_F05_WORKER_SHA256 = "7950ce24647ca0e05b8191f7d2c33629d52f61c6efddc80ef095ea8f4ae78e40"
+# Digests canônicos (LF) pinados no produtor confiável (P1-01 / P1-02 / G1-C2)
+TRUSTED_F05_SUPERVISOR_SHA256 = "d3b52558adeea8a251854b6a959b9d7abcaab78340927de98e7d77f961466b1c"
+TRUSTED_F05_WORKER_SHA256 = "8f10e9b3bd067f9a9ae4f649c0a5456b0b563b25c99cd930e08c654bbe616cba"
 TRUSTED_F05_FIXTURES_SHA256 = "5ffa60edb82ed65fd527a9dd4d686f5a18605603fa7f8a254c0239d8849e11d7"
-TRUSTED_F05_AUX_MANIFEST_SHA256 = "da5fb5222a73fb4854492408b0aaac20b15e6db67858fcd2cd7f6af0fc478b55"
+TRUSTED_F05_AUX_MANIFEST_SHA256 = "b68cf021911fa2e732511534c8f868fe6a93a714d2a89669c47d35f722839abd"
 
 MANDATORY_COMPAT_STEP = "Real native MySQL old and new writers"
 
@@ -77,7 +77,6 @@ def verify_compatibility_job(jobs_path: Path, head: str, run: dict) -> dict:
     for step in steps:
         if not isinstance(step, dict):
             raise SystemExit("Invalid step entry in compatibility job")
-        # P2: exige conclusão positiva explícita — recusa null, "", skipped, neutral, failure, cancelled, timed_out
         if step.get("status") not in ("completed", None):
             raise SystemExit(f"Compatibility step not completed: {step.get('name')}")
         if step.get("conclusion") != "success":
@@ -123,8 +122,23 @@ def extract_and_verify_payload(tar_path: Path, dest: Path) -> tuple[str, dict]:
     return pkg_sha, manifest
 
 
-def bootstrap_disposable_schema(payload_dir: Path, php_bin: str, db_env: dict) -> None:
-    """Inicializa schema SQL no banco descartável vazio exclusivamente a partir do payload extraído."""
+def bootstrap_disposable_schema_trusted(
+    trusted_repo_root: Path,
+    aux_manifest_path: Path,
+    php_bin: str,
+    db_env: dict,
+) -> None:
+    """A3: Inicializa schema e seed EXCLUSIVAMENTE a partir da referência confiável verificada por SHA-256."""
+    aux_manifest = json.loads(aux_manifest_path.read_text(encoding="utf-8"))
+    schema_files = aux_manifest.get("schema_files")
+    if not isinstance(schema_files, dict) or not schema_files:
+        raise SystemExit("Trusted schema_files missing from f05-aux-manifest.json")
+
+    for rel_path, expected_sha in schema_files.items():
+        p = trusted_repo_root / rel_path
+        if not p.is_file() or canonical_text_sha256(p) != expected_sha:
+            raise SystemExit(f"Trusted schema/seed file integrity mismatch: {rel_path}")
+
     bootstrap_code = r"""
 $host = getenv('DB_HOST'); $port = getenv('DB_PORT') ?: '3306'; $db = getenv('DB_DATABASE');
 $user = getenv('DB_USERNAME'); $pass = getenv('DB_PASSWORD'); $root = $argv[1];
@@ -132,23 +146,52 @@ $pdo = new PDO("mysql:host={$host};port={$port};dbname={$db};charset=utf8mb4", $
 $has009 = $pdo->query("SHOW TABLES LIKE 'rumo10_f01_respostas'")->fetchColumn();
 if ($has009 !== false) { exit(0); }
 foreach (['001.sql','002.sql','003.sql','004.sql','005-growth.sql','006-balance-and-maintenance.sql'] as $sql) {
-    $path = $root . '/database/' . $sql;
-    if (!is_file($path)) { fwrite(STDERR, "Missing SQL schema in payload: {$sql}\n"); exit(3); }
-    $pdo->exec(file_get_contents($path));
+    $pdo->exec(file_get_contents($root . '/database/' . $sql));
 }
-if (is_file($root . '/database/seed_balance.php')) {
-    require_once $root . '/database/seed_balance.php';
-    if (function_exists('seed_balance_data')) { seed_balance_data($pdo); }
-}
+require_once $root . '/database/seed_balance.php';
+seed_balance_data($pdo);
 foreach (['007-recalibracao-ofensiva.sql','008-penalties-balance.sql','009-f01-canonical-telemetry.sql'] as $sql) {
-    $path = $root . '/database/' . $sql;
-    if (!is_file($path)) { fwrite(STDERR, "Missing SQL schema in payload: {$sql}\n"); exit(3); }
-    $pdo->exec(file_get_contents($path));
+    $pdo->exec(file_get_contents($root . '/database/' . $sql));
 }
 """
-    proc = subprocess.run([php_bin, "-r", bootstrap_code, str(payload_dir)], env=db_env, capture_output=True, text=True)
+    proc = subprocess.run(
+        [php_bin, "-r", bootstrap_code, str(trusted_repo_root)],
+        env=db_env,
+        capture_output=True,
+        text=True,
+    )
     if proc.returncode != 0:
-        raise SystemExit(f"Disposable MySQL schema bootstrap failed: {(proc.stderr or proc.stdout)[:400]}")
+        raise SystemExit(f"Trusted disposable MySQL schema bootstrap failed: {(proc.stderr or proc.stdout)[:400]}")
+
+
+def create_least_privilege_worker_db_user(php_bin: str, admin_env: dict, db_name: str) -> tuple[str, str]:
+    """A2: Cria credencial MySQL efêmera de privilégio mínimo (somente DML no banco descartável)."""
+    worker_user = f"f05_w_{secrets.token_hex(4)}"
+    worker_pass = secrets.token_hex(16)
+    code = r"""
+$host = getenv('DB_HOST'); $port = getenv('DB_PORT') ?: '3306';
+$user = getenv('DB_USERNAME'); $pass = getenv('DB_PASSWORD');
+$db = $argv[1]; $wUser = $argv[2]; $wPass = $argv[3];
+$pdo = new PDO("mysql:host={$host};port={$port};charset=utf8mb4", $user, $pass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$pdo->exec("DROP USER IF EXISTS '{$wUser}'@'127.0.0.1'");
+$pdo->exec("CREATE USER '{$wUser}'@'127.0.0.1' IDENTIFIED BY '{$wPass}'");
+$pdo->exec("GRANT SELECT, INSERT, UPDATE, DELETE ON `{$db}`.* TO '{$wUser}'@'127.0.0.1'");
+$pdo->exec("FLUSH PRIVILEGES");
+"""
+    proc = subprocess.run([php_bin, "-r", code, db_name, worker_user, worker_pass], env=admin_env, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise SystemExit(f"Failed to provision least-privilege MySQL worker user: {(proc.stderr or proc.stdout)[:400]}")
+    return worker_user, worker_pass
+
+
+def drop_least_privilege_worker_db_user(php_bin: str, admin_env: dict, worker_user: str) -> None:
+    code = r"""
+$host = getenv('DB_HOST'); $port = getenv('DB_PORT') ?: '3306';
+$user = getenv('DB_USERNAME'); $pass = getenv('DB_PASSWORD'); $wUser = $argv[1];
+$pdo = new PDO("mysql:host={$host};port={$port};charset=utf8mb4", $user, $pass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$pdo->exec("DROP USER IF EXISTS '{$wUser}'@'127.0.0.1'");
+"""
+    subprocess.run([php_bin, "-r", code, worker_user], env=admin_env, capture_output=True, text=True)
 
 
 def verify_f05_payload(
@@ -158,9 +201,11 @@ def verify_f05_payload(
     worker_path: Path,
     fixtures_path: Path,
     aux_manifest_path: Path,
+    trusted_repo_root: Path,
     aux_root: Path,
+    worker_user: str,
+    require_os_isolation: bool,
 ) -> dict:
-    # Integridade criptográfica dos 4 artefatos confiáveis antes da execução (P1-02)
     if not supervisor_path.is_file() or canonical_text_sha256(supervisor_path) != TRUSTED_F05_SUPERVISOR_SHA256:
         raise SystemExit("Trusted F05 supervisor missing or integrity digest mismatch")
     if not worker_path.is_file() or canonical_text_sha256(worker_path) != TRUSTED_F05_WORKER_SHA256:
@@ -179,22 +224,22 @@ def verify_f05_payload(
             f"Disposable isolated MySQL database required for mandatory 12-control F05 verification (got host={db_host!r}, db={db_name!r})"
         )
 
-    # Ambiente estritamente sanitizado para o supervisor (sem GH_TOKEN / GITHUB_TOKEN / credenciais externas)
     sup_env = {}
     for k in ("PATH", "Path", "SYSTEMROOT", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP",
               "DB_HOST", "DB_PORT", "DB_DATABASE", "DB_USERNAME", "DB_PASSWORD"):
         if k in os.environ:
             sup_env[k] = os.environ[k]
 
-    with tempfile.TemporaryDirectory(prefix="r10-f05-verify-") as tmp:
-        payload_dir = Path(tmp) / "payload"
-        payload_dir.mkdir(parents=True, exist_ok=True)
-        pkg_sha_before, manifest = extract_and_verify_payload(tar_path, payload_dir)
+    bootstrap_disposable_schema_trusted(trusted_repo_root, aux_manifest_path, php_bin, sup_env)
+    w_db_user, w_db_pass = create_least_privilege_worker_db_user(php_bin, sup_env, db_name)
 
-        bootstrap_disposable_schema(payload_dir, php_bin, sup_env)
+    try:
+        with tempfile.TemporaryDirectory(prefix="r10-f05-verify-") as tmp:
+            payload_dir = Path(tmp) / "payload"
+            payload_dir.mkdir(parents=True, exist_ok=True)
+            pkg_sha_before, manifest = extract_and_verify_payload(tar_path, payload_dir)
 
-        proc = subprocess.run(
-            [
+            cmd = [
                 php_bin,
                 str(supervisor_path),
                 "--target", str(payload_dir),
@@ -202,54 +247,62 @@ def verify_f05_payload(
                 "--fixtures", str(fixtures_path),
                 "--aux-manifest", str(aux_manifest_path),
                 "--aux-root", str(aux_root),
+                "--worker-db-user", w_db_user,
+                "--worker-db-pass", w_db_pass,
                 "--mysql",
-            ],
-            env=sup_env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        try:
-            report = json.loads(proc.stdout)
-        except Exception as exc:
-            raise SystemExit(
-                f"F05 supervisor returned non-JSON output (exit {proc.returncode}): {proc.stderr[:400]}"
-            ) from exc
+            ]
+            if require_os_isolation:
+                cmd += ["--require-os-isolation", "--worker-user", worker_user or "nobody"]
+            elif worker_user:
+                cmd += ["--worker-user", worker_user]
 
-        if (
-            proc.returncode != 0
-            or report.get("ok") is not True
-            or report.get("supervisor_isolated") is not True
-            or report.get("mysql_verified") is not True
-            or report.get("contract") != F05_CONTRACT
-            or report.get("supervisor_sha256") != TRUSTED_F05_SUPERVISOR_SHA256
-            or report.get("worker_sha256") != TRUSTED_F05_WORKER_SHA256
-            or report.get("fixtures_sha256") != TRUSTED_F05_FIXTURES_SHA256
-            or report.get("aux_manifest_sha256") != TRUSTED_F05_AUX_MANIFEST_SHA256
-            or int(report.get("checks_passed", 0)) != 12
-            or int(report.get("checks_total", 0)) != 12
-        ):
-            raise SystemExit(
-                f"F05 behavioral verification failed: {report.get('error') or report.get('failures')}"
-            )
+            proc = subprocess.run(cmd, env=sup_env, capture_output=True, text=True, check=False)
+            try:
+                report = json.loads(proc.stdout)
+            except Exception as exc:
+                raise SystemExit(
+                    f"F05 supervisor returned non-JSON output (exit {proc.returncode}): {proc.stderr[:400]}"
+                ) from exc
 
-        pkg_sha_after = file_sha256(tar_path)
-        if pkg_sha_after != pkg_sha_before:
-            raise SystemExit("Payload modified after F05 behavioral verification")
+            if (
+                proc.returncode != 0
+                or report.get("ok") is not True
+                or report.get("supervisor_isolated") is not True
+                or report.get("mysql_verified") is not True
+                or (require_os_isolation and not isinstance(report.get("os_isolation"), dict))
+                or report.get("contract") != F05_CONTRACT
+                or report.get("supervisor_sha256") != TRUSTED_F05_SUPERVISOR_SHA256
+                or report.get("worker_sha256") != TRUSTED_F05_WORKER_SHA256
+                or report.get("fixtures_sha256") != TRUSTED_F05_FIXTURES_SHA256
+                or report.get("aux_manifest_sha256") != TRUSTED_F05_AUX_MANIFEST_SHA256
+                or int(report.get("checks_passed", 0)) != 12
+                or int(report.get("checks_total", 0)) != 12
+            ):
+                raise SystemExit(
+                    f"F05 behavioral verification failed: {report.get('error') or report.get('failures')}"
+                )
 
-        return {
-            "contract": F05_CONTRACT,
-            "supervisor_isolated": True,
-            "mysql_verified": True,
-            "supervisor_sha256": TRUSTED_F05_SUPERVISOR_SHA256,
-            "worker_sha256": TRUSTED_F05_WORKER_SHA256,
-            "fixtures_sha256": TRUSTED_F05_FIXTURES_SHA256,
-            "aux_manifest_sha256": TRUSTED_F05_AUX_MANIFEST_SHA256,
-            "package_sha256": pkg_sha_after,
-            "runtime_file_count": len(manifest.get("files", {})),
-            "checks_passed": report["checks_passed"],
-            "checks_total": report["checks_total"],
-        }
+            pkg_sha_after = file_sha256(tar_path)
+            if pkg_sha_after != pkg_sha_before:
+                raise SystemExit("Payload modified after F05 behavioral verification")
+
+            return {
+                "contract": F05_CONTRACT,
+                "supervisor_isolated": True,
+                "os_isolation": report.get("os_isolation"),
+                "mysql_least_privilege_user": True,
+                "mysql_verified": True,
+                "supervisor_sha256": TRUSTED_F05_SUPERVISOR_SHA256,
+                "worker_sha256": TRUSTED_F05_WORKER_SHA256,
+                "fixtures_sha256": TRUSTED_F05_FIXTURES_SHA256,
+                "aux_manifest_sha256": TRUSTED_F05_AUX_MANIFEST_SHA256,
+                "package_sha256": pkg_sha_after,
+                "runtime_file_count": len(manifest.get("files", {})),
+                "checks_passed": report["checks_passed"],
+                "checks_total": report["checks_total"],
+            }
+    finally:
+        drop_least_privilege_worker_db_user(php_bin, sup_env, w_db_user)
 
 
 def main():
@@ -260,6 +313,8 @@ def main():
     parser.add_argument("--recovery", action="store_true")
     parser.add_argument("--jobs", type=Path, default=None)
     parser.add_argument("--require-f05-contract", action="store_true")
+    parser.add_argument("--require-os-isolation", action="store_true")
+    parser.add_argument("--worker-user", default="nobody")
     parser.add_argument("--php-bin", default=os.environ.get("PHP_BIN", "php"))
     parser.add_argument("--supervisor", type=Path, default=None)
     parser.add_argument("--worker", type=Path, default=None)
@@ -268,7 +323,6 @@ def main():
     parser.add_argument("--aux-root", type=Path, default=None)
     args = parser.parse_args()
 
-    # P2: saída exclusiva por tentativa — nunca sobrescreve nem apaga artefatos pré-existentes de outra execução
     if args.out.exists() and any((args.out / name).exists() for name in ("release.tar.gz", "candidate.json")):
         raise SystemExit("Refusing to overwrite pre-existing output artifacts in output directory")
 
@@ -315,8 +369,9 @@ def main():
     if len(inventory) != len(set(inventory)) or set(inventory) != runtime:
         raise SystemExit("Unregistered runtime path change")
 
-    # P2: staging exclusivo da tentativa — só promove para args.out após 100% de aprovação
     attempt_stage = Path(tempfile.mkdtemp(prefix=f"r10-attempt-{run['id']}-{run['run_attempt']}-{secrets.token_hex(4)}-"))
+    if os.name != "nt":
+        os.chmod(attempt_stage, 0o700)
     stage_out = attempt_stage / "sealed"
     try:
         data_contracts = [V3_CONTRACT]
@@ -333,11 +388,12 @@ def main():
 
         if not args.recovery and args.require_f05_contract:
             trusted_root = Path(__file__).resolve().parents[1]
+            trusted_repo_root = Path(__file__).resolve().parents[2]
             supervisor_path = args.supervisor or (trusted_root / "tests" / "f05-oracle-supervisor.php")
             worker_path = args.worker or (trusted_root / "tests" / "f05-oracle-worker.php")
             fixtures_path = args.fixtures or (trusted_root / "tests" / "f05-saves.json")
             aux_manifest_path = args.aux_manifest or (trusted_root / "tests" / "f05-aux-manifest.json")
-            aux_root = args.aux_root or args.repo
+            aux_root = args.aux_root or trusted_repo_root
 
             f05_proof = verify_f05_payload(
                 tar_path,
@@ -346,7 +402,10 @@ def main():
                 worker_path,
                 fixtures_path,
                 aux_manifest_path,
+                trusted_repo_root,
                 aux_root,
+                args.worker_user if args.require_os_isolation else "",
+                args.require_os_isolation,
             )
             if f05_proof["package_sha256"] != envelope["package_sha256"]:
                 raise SystemExit("Sealed package digest differs from F05 verified payload")
@@ -364,7 +423,6 @@ def main():
             envelope["required_migrations"] = ["009"]
         (stage_out / "candidate.json").write_text(json.dumps(envelope, indent=2) + "\n", encoding="utf-8")
 
-        # Promoção atômica para a área de saída exclusiva somente após aprovação integral
         args.out.mkdir(mode=0o700, parents=True, exist_ok=True)
         shutil.move(str(tar_path), str(args.out / "release.tar.gz"))
         shutil.move(str(stage_out / "candidate.json"), str(args.out / "candidate.json"))

@@ -1,7 +1,19 @@
 {
-  "schema": "rumo10-f05-aux-manifest-v1",
-  "purpose": "Auxiliary read-only reference files required for isolated F05 behavioral MySQL verification; never packaged into production runtime.",
-  "files": {
+  "schema": "rumo10-f05-aux-manifest-v2",
+  "purpose": "Trusted read-only schema, seed and auxiliary reference files for isolated F05 verification; never added to the 229-path production runtime inventory.",
+  "schema_files": {
+    "database/001.sql": "d437daff51510b89ea13ad65ed323bd029a4805643720ad86d85451332a9fa0c",
+    "database/002.sql": "c1d7f18b933651da98a1de6ba1444a24f1f2b166a86b635eb5f7155e65c1d596",
+    "database/003.sql": "879e7b752adba4d9ee63e3a5abfe6ab64871a06ce2f3605091e358234c7de20d",
+    "database/004.sql": "ad154f7d86c4b56209db3981236eb0c93f4f6439dcc534e4aa6e33cc309f3b75",
+    "database/005-growth.sql": "678b5e7f90d42dbd5501b159d8832e9636d17c7f111524fca57286bd83b62879",
+    "database/006-balance-and-maintenance.sql": "146b58ad5c430c14072fa6d772594f1c131f4c0adf5a2fda098973caac415b23",
+    "database/seed_balance.php": "b9989dd8393b6f0b9eaade6f1c5355d8d3ba687c78f46f98dfb2e0cdae8f9777",
+    "database/007-recalibracao-ofensiva.sql": "81b9c3e404f77e23116980f63e9bc86ad2b3d7e47224a4da5aee91c8a7ef7553",
+    "database/008-penalties-balance.sql": "e704140665e34c205b381688fddcb2b1069908aa09ff7482cdba16b8827b7a81",
+    "database/009-f01-canonical-telemetry.sql": "0cb513015ddd8650885d55677df8717e3c0557838d7f42af904272744a8dda8a"
+  },
+  "aux_files": {
     "database/player-catalog.json": "ba4ee14aab0e36ff637e347b9e738666f881fdd697a9133d986a9981e8ba94a3",
     "database/rosters/23c0cb3891267f3fcfd5.json": "da486015e731c7e8805898079c49be48de992a69e6f47d8cc27596bcb7aadcdb"
   }

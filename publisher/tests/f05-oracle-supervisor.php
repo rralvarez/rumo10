@@ -2,17 +2,21 @@
 declare(strict_types=1);
 
 /**
- * Supervisor Confiável do Contrato F05 (rumo10-discipline-f05-v1) — P1-01 e P1-02.
+ * Supervisor Confiável do Contrato F05 (rumo10-discipline-f05-v1) — P1-01 / P1-02 / G1-C2.
  *
- * Garantias de separação:
+ * Garantias:
  * - NUNCA carrega app/bootstrap.php nem qualquer arquivo do runtime candidato neste processo.
- * - Executa o runtime candidato exclusivamente via subprocesso isolado (f05-oracle-worker.php)
- *   com ambiente sanitizado, entradas somente leitura e timeout rígido.
- * - Realiza todas as 12 asserções (F05-01..F05-12) independentemente, incluindo auditoria
- *   direta de conteúdo no MySQL descartável via conexão PDO independente do supervisor.
+ * - Executa o runtime candidato exclusivamente via worker isolado por fases (f05-oracle-worker.php),
+ *   com suporte a usuário distinto do SO (--worker-user nobody via sudo -n -u) e falha fechada (--require-os-isolation).
+ * - Separa credenciais MySQL: o supervisor usa sua conexão independente; o worker recebe credenciais de privilégio mínimo.
+ * - Captura snapshots completos e independentes de todas as 5 tabelas após cada fase (init, replay, stale).
  */
 
-$opts = getopt('', ['target:', 'fixtures:', 'worker:', 'aux-manifest:', 'aux-root:', 'mysql', 'timeout:']);
+$opts = getopt('', [
+    'target:', 'fixtures:', 'worker:', 'aux-manifest:', 'aux-root:',
+    'mysql', 'timeout:', 'worker-user:', 'require-os-isolation',
+    'worker-db-user:', 'worker-db-pass:',
+]);
 $target = isset($opts['target']) ? realpath((string)$opts['target']) : false;
 $fixturesPath = isset($opts['fixtures']) ? realpath((string)$opts['fixtures']) : realpath(__DIR__ . '/f05-saves.json');
 $workerPath = isset($opts['worker']) ? realpath((string)$opts['worker']) : realpath(__DIR__ . '/f05-oracle-worker.php');
@@ -20,6 +24,10 @@ $auxManifestPath = isset($opts['aux-manifest']) ? realpath((string)$opts['aux-ma
 $auxRoot = isset($opts['aux-root']) ? realpath((string)$opts['aux-root']) : false;
 $runMysql = array_key_exists('mysql', $opts);
 $timeoutSec = isset($opts['timeout']) ? max(5, (int)$opts['timeout']) : 60;
+$workerUser = isset($opts['worker-user']) ? trim((string)$opts['worker-user']) : '';
+$requireOsIsolation = array_key_exists('require-os-isolation', $opts);
+$workerDbUser = isset($opts['worker-db-user']) ? (string)$opts['worker-db-user'] : '';
+$workerDbPass = isset($opts['worker-db-pass']) ? (string)$opts['worker-db-pass'] : '';
 
 function canonicalSha(string $path): string {
     return hash('sha256', str_replace("\r\n", "\n", (string)file_get_contents($path)));
@@ -35,8 +43,8 @@ function supFail(string $reason, array $extra = []): never {
     exit(2);
 }
 
-function copyDirRecursive(string $src, string $dst): void {
-    if (!is_dir($dst) && !mkdir($dst, 0700, true)) {
+function copyRuntimeToStaging(string $src, string $dst): void {
+    if (!is_dir($dst) && !mkdir($dst, 0755, true)) {
         throw new RuntimeException("Falha ao criar diretório de staging: {$dst}");
     }
     $allowedRoots = ['app', 'bin', 'database', 'deploy', 'public'];
@@ -46,7 +54,7 @@ function copyDirRecursive(string $src, string $dst): void {
             continue;
         }
         $subDst = $dst . DIRECTORY_SEPARATOR . $rootSub;
-        if (!is_dir($subDst) && !mkdir($subDst, 0700, true)) {
+        if (!is_dir($subDst) && !mkdir($subDst, 0755, true)) {
             throw new RuntimeException("Falha ao criar subdiretório: {$subDst}");
         }
         $dirIt = new RecursiveDirectoryIterator($subSrc, FilesystemIterator::SKIP_DOTS);
@@ -64,7 +72,7 @@ function copyDirRecursive(string $src, string $dst): void {
             $rel = substr($item->getPathname(), strlen($subSrc) + 1);
             $destPath = $subDst . DIRECTORY_SEPARATOR . $rel;
             if ($item->isDir()) {
-                if (!is_dir($destPath) && !mkdir($destPath, 0700, true)) {
+                if (!is_dir($destPath) && !mkdir($destPath, 0755, true)) {
                     throw new RuntimeException("Falha ao criar subdiretório: {$destPath}");
                 }
             } else {
@@ -76,10 +84,11 @@ function copyDirRecursive(string $src, string $dst): void {
     }
 }
 
-function setTreeReadOnly(string $dir): void {
+function setTreeReadOnlyForDistinctUid(string $dir): void {
     if (PHP_OS_FAMILY === 'Windows') {
         return;
     }
+    // Owned by supervisor UID: 0555 dirs / 0444 files -> worker sob UID distinto (nobody) pode apenas ler, jamais escrever ou chmod
     $it = new RecursiveIteratorIterator(
         new RecursiveDirectoryIterator($dir, FilesystemIterator::SKIP_DOTS),
         RecursiveIteratorIterator::CHILD_FIRST
@@ -114,16 +123,35 @@ function removeTreeRecursive(string $dir): void {
     @rmdir($dir);
 }
 
-function runWorkerIsolated(array $cmd, array $env, int $timeoutSec): array {
+function verifyOsUserIsolation(string $workerUser): array {
+    if (PHP_OS_FAMILY === 'Windows') {
+        throw new RuntimeException('OS UID isolation (--require-os-isolation) unavailable on Windows host');
+    }
+    if ($workerUser === '' || !preg_match('/^[a-z_][a-z0-9_-]{0,31}$/', $workerUser)) {
+        throw new RuntimeException("Invalid worker OS username: {$workerUser}");
+    }
+    $supUid = function_exists('posix_getuid') ? posix_getuid() : (int)trim((string)shell_exec('id -u'));
+    $probe = runRawProcess(['sudo', '-n', '-u', $workerUser, '--', 'id', '-u'], ['PATH' => '/usr/bin:/bin'], 10);
+    if ($probe[0] !== 0 || !ctype_digit(trim($probe[1]))) {
+        throw new RuntimeException("OS UID isolation failed for user {$workerUser}: " . trim($probe[2]));
+    }
+    $wUid = (int)trim($probe[1]);
+    if ($wUid === 0 || $wUid === $supUid) {
+        throw new RuntimeException("Worker UID ({$wUid}) must be unprivileged and distinct from supervisor UID ({$supUid})");
+    }
+    return ['supervisor_uid' => $supUid, 'worker_uid' => $wUid, 'worker_user' => $workerUser];
+}
+
+function runRawProcess(array $cmd, array $env, int $timeoutSec): array {
     $stdoutFile = tmpfile();
     $stderrFile = tmpfile();
     if (!$stdoutFile || !$stderrFile) {
-        throw new RuntimeException('Streams temporários indisponíveis para worker');
+        throw new RuntimeException('Streams temporários indisponíveis');
     }
     try {
         $proc = proc_open($cmd, [0 => ['pipe', 'r'], 1 => $stdoutFile, 2 => $stderrFile], $pipes, null, $env);
         if (!is_resource($proc)) {
-            throw new RuntimeException('Falha ao iniciar processo worker isolado');
+            throw new RuntimeException('Falha ao iniciar subprocesso');
         }
         fclose($pipes[0]);
         $deadline = microtime(true) + $timeoutSec;
@@ -137,7 +165,7 @@ function runWorkerIsolated(array $cmd, array $env, int $timeoutSec): array {
             if (microtime(true) > $deadline) {
                 proc_terminate($proc);
                 proc_close($proc);
-                throw new RuntimeException("Timeout ({$timeoutSec}s) excedido no worker isolado");
+                throw new RuntimeException("Timeout ({$timeoutSec}s) excedido no subprocesso");
             }
             usleep(20000);
         }
@@ -147,13 +175,83 @@ function runWorkerIsolated(array $cmd, array $env, int $timeoutSec): array {
         }
         rewind($stdoutFile);
         rewind($stderrFile);
-        $stdout = (string)stream_get_contents($stdoutFile, 4 * 1024 * 1024);
-        $stderr = (string)stream_get_contents($stderrFile, 256 * 1024);
-        return [$exitCode, $stdout, $stderr];
+        return [
+            $exitCode,
+            (string)stream_get_contents($stdoutFile, 4 * 1024 * 1024),
+            (string)stream_get_contents($stderrFile, 256 * 1024),
+        ];
     } finally {
         fclose($stdoutFile);
         fclose($stderrFile);
     }
+}
+
+function runWorkerPhase(array $phpCmd, array $sanitizedEnv, int $timeoutSec, string $workerUser): array {
+    if ($workerUser !== '') {
+        // Propaga apenas as variáveis sanitizadas explicitamente via env -i sob UID distinto
+        $envPairs = [];
+        foreach ($sanitizedEnv as $k => $v) {
+            $envPairs[] = $k . '=' . $v;
+        }
+        $cmd = array_merge(['sudo', '-n', '-u', $workerUser, '--', 'env', '-i'], $envPairs, $phpCmd);
+        $procEnv = ['PATH' => '/usr/bin:/bin'];
+    } else {
+        $cmd = $phpCmd;
+        $procEnv = $sanitizedEnv;
+    }
+    [$code, $stdout, $stderr] = runRawProcess($cmd, $procEnv, $timeoutSec);
+    $data = json_decode($stdout, true);
+    if ($code !== 0 || !is_array($data) || ($data['worker_ok'] ?? false) !== true) {
+        $err = is_array($data) ? (string)($data['error'] ?? '') : '';
+        if ($err === '') {
+            $err = 'exit ' . $code . ' stderr=' . substr(trim($stderr), 0, 300);
+        }
+        throw new RuntimeException("Worker isolado falhou: {$err}");
+    }
+    return $data;
+}
+
+/**
+ * Captura snapshot completo e independente de todas as 5 tabelas relevantes no MySQL descartável (Unidade B).
+ * Compara conteúdo integral, identidade dos registros e hashes canônicos — nunca apenas contagem de linhas.
+ */
+function captureFullDbSnapshot(PDO $pdo, int $careerId): array {
+    $qCar = $pdo->prepare('SELECT id, conta_id, nome, cidade, uf, posicao, idade, temporada, rodada, etapa, clube, tier, versao, feedback_json FROM rumo10_carreiras WHERE id = ?');
+    $qCar->execute([$careerId]);
+    $career = $qCar->fetch() ?: null;
+
+    $qUni = $pdo->prepare('SELECT carreira_id, estado_json FROM rumo10_universos WHERE carreira_id = ?');
+    $qUni->execute([$careerId]);
+    $universe = $qUni->fetch() ?: null;
+
+    $qDec = $pdo->prepare('SELECT id, carreira_id, chave, comando, request_hash, versao_anterior, chance, sorteio, classe, regras, resultado_json FROM rumo10_decisoes WHERE carreira_id = ? ORDER BY id ASC');
+    $qDec->execute([$careerId]);
+    $decisoes = $qDec->fetchAll();
+
+    $qOut = $pdo->prepare('SELECT id, carreira_id, command_uid, chave, engine_commit, total_eventos, payload_json, estado FROM rumo10_f01_outbox WHERE carreira_id = ? ORDER BY id ASC');
+    $qOut->execute([$careerId]);
+    $outbox = $qOut->fetchAll();
+
+    $qResp = $pdo->prepare('SELECT carreira_id, chave, command_uid, request_hash, versao_anterior, versao_resultante, contract_version, resposta_json FROM rumo10_f01_respostas WHERE carreira_id = ? ORDER BY versao_resultante ASC, chave ASC');
+    $qResp->execute([$careerId]);
+    $respostas = $qResp->fetchAll();
+
+    $tables = [
+        'rumo10_carreiras' => $career,
+        'rumo10_universos' => $universe,
+        'rumo10_decisoes' => $decisoes,
+        'rumo10_f01_outbox' => $outbox,
+        'rumo10_f01_respostas' => $respostas,
+    ];
+    $tableHashes = [];
+    foreach ($tables as $tName => $rows) {
+        $tableHashes[$tName] = hash('sha256', json_encode($rows, JSON_THROW_ON_ERROR));
+    }
+    return [
+        'tables' => $tables,
+        'table_hashes' => $tableHashes,
+        'canonical_sha256' => hash('sha256', json_encode($tableHashes, JSON_THROW_ON_ERROR)),
+    ];
 }
 
 if (!$target || !is_file($target . '/app/bootstrap.php')) {
@@ -184,24 +282,33 @@ function supCheck(bool $cond, string $id, string $label): void {
 $stagingDir = null;
 $supPdo = null;
 $accountId = 0;
+$osIsolationInfo = null;
 
 try {
-    // Monta staging somente leitura isolado para o worker (e injeta dados auxiliares verificados se necessário)
+    if ($requireOsIsolation) {
+        $effectiveUser = $workerUser !== '' ? $workerUser : 'nobody';
+        $osIsolationInfo = verifyOsUserIsolation($effectiveUser);
+        $workerUser = $effectiveUser;
+    } elseif ($workerUser !== '') {
+        $osIsolationInfo = verifyOsUserIsolation($workerUser);
+    }
+
+    // Monta staging somente leitura isolado para o worker (0555/0444 owned by supervisor)
     $stagingDir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'r10-f05-worker-ro-' . bin2hex(random_bytes(8));
     $workerTarget = $stagingDir . DIRECTORY_SEPARATOR . 'runtime';
     $workerFixtures = $stagingDir . DIRECTORY_SEPARATOR . 'f05-saves.json';
-    copyDirRecursive($target, $workerTarget);
-    if (!copy($fixturesPath, $workerFixtures)) {
-        throw new RuntimeException('Falha ao copiar fixtures para staging isolado');
+    $workerScriptCopy = $stagingDir . DIRECTORY_SEPARATOR . 'f05-oracle-worker.php';
+    copyRuntimeToStaging($target, $workerTarget);
+    if (!copy($fixturesPath, $workerFixtures) || !copy($workerPath, $workerScriptCopy)) {
+        throw new RuntimeException('Falha ao copiar fixtures/worker para staging isolado');
     }
 
-    // Se o staging não contém player-catalog.json ou rosters necessários, injeta exclusivamente no staging a partir de --aux-root verificado criptograficamente
     if ($runMysql) {
         if (!$auxManifestPath || !is_file($auxManifestPath)) {
             throw new RuntimeException('Manifesto auxiliar (f05-aux-manifest.json) ausente para execução MySQL');
         }
         $auxManifest = json_decode((string)file_get_contents($auxManifestPath), true, 512, JSON_THROW_ON_ERROR);
-        $auxFiles = $auxManifest['files'] ?? null;
+        $auxFiles = $auxManifest['aux_files'] ?? ($auxManifest['files'] ?? null);
         if (!is_array($auxFiles) || $auxFiles === []) {
             throw new RuntimeException('Manifesto auxiliar inválido');
         }
@@ -223,7 +330,7 @@ try {
                 throw new RuntimeException("Divergência criptográfica em arquivo auxiliar {$relPath}: esperado {$expectedSha}, obtido {$actualSha}");
             }
             $dstParent = dirname($dstAux);
-            if (!is_dir($dstParent) && !mkdir($dstParent, 0700, true)) {
+            if (!is_dir($dstParent) && !mkdir($dstParent, 0755, true)) {
                 throw new RuntimeException("Falha ao criar diretório auxiliar no staging: {$dstParent}");
             }
             if (!copy($srcAux, $dstAux)) {
@@ -232,12 +339,9 @@ try {
         }
     }
 
-    setTreeReadOnly($workerTarget);
-    if (PHP_OS_FAMILY !== 'Windows') {
-        @chmod($workerFixtures, 0444);
-    }
+    setTreeReadOnlyForDistinctUid($stagingDir);
 
-    // Ambiente sanitizado: zero tokens GitHub/CI, zero credenciais produtivas, zero caminhos do produtor
+    // Ambiente estritamente sanitizado (zero tokens GitHub/CI, zero segredos produtivos)
     $sanitizedEnv = [];
     foreach (['PATH', 'Path', 'SYSTEMROOT', 'SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP'] as $sysVar) {
         $val = getenv($sysVar);
@@ -246,78 +350,18 @@ try {
         }
     }
 
-    $cmd = [PHP_BINARY, $workerPath, '--target', $workerTarget, '--fixtures', $workerFixtures];
+    // FASE 0: Execução em memória (F05-01..07, F05-11, F05-12)
+    $pureData = runWorkerPhase(
+        [PHP_BINARY, $workerScriptCopy, '--target', $workerTarget, '--fixtures', $workerFixtures, '--phase', 'pure'],
+        $sanitizedEnv,
+        $timeoutSec,
+        $workerUser
+    );
+    $obs = $pureData['observations'] ?? [];
 
-    if ($runMysql) {
-        $dbHost = (string)(getenv('DB_HOST') ?: '');
-        $dbPort = (string)(getenv('DB_PORT') ?: '3306');
-        $dbName = (string)(getenv('DB_DATABASE') ?: '');
-        $dbUser = (string)(getenv('DB_USERNAME') ?: '');
-        $dbPass = (string)(getenv('DB_PASSWORD') ?: '');
-
-        if ($dbHost !== '127.0.0.1' || !preg_match('/^(rumo_compatible_synthetic|rumo10_disposable_[a-z0-9_]+)$/', $dbName)) {
-            supFail("Banco MySQL não isolado recusado pelo supervisor: host={$dbHost} db={$dbName}");
-        }
-        $supPdo = new PDO(
-            "mysql:host={$dbHost};port={$dbPort};dbname={$dbName};charset=utf8mb4",
-            $dbUser,
-            $dbPass,
-            [
-                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-                PDO::ATTR_EMULATE_PREPARES => false,
-                PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-            ]
-        );
-        $supPdo->exec("SET time_zone = '+00:00'");
-
-        // Supervisor cria conta descartável isolada para o worker
-        $email = 'f05-sup-' . bin2hex(random_bytes(5)) . '@example.invalid';
-        $supPdo->prepare('INSERT INTO rumo10_contas(email,senha_hash) VALUES(?,?)')
-            ->execute([$email, password_hash('isolated-only', PASSWORD_DEFAULT)]);
-        $accountId = (int)$supPdo->lastInsertId();
-
-        $sanitizedEnv['DB_HOST'] = $dbHost;
-        $sanitizedEnv['DB_PORT'] = $dbPort;
-        $sanitizedEnv['DB_DATABASE'] = $dbName;
-        $sanitizedEnv['DB_USERNAME'] = $dbUser;
-        $sanitizedEnv['DB_PASSWORD'] = $dbPass;
-
-        $cmd[] = '--mysql';
-        $cmd[] = '--account-id';
-        $cmd[] = (string)$accountId;
-    }
-
-    [$wCode, $wStdout, $wStderr] = runWorkerIsolated($cmd, $sanitizedEnv, $timeoutSec);
-    $wData = json_decode($wStdout, true);
-    if ($wCode !== 0 || !is_array($wData) || ($wData['worker_ok'] ?? false) !== true || !is_array($wData['observations'] ?? null)) {
-        supFail(
-            'Worker isolado falhou: ' . ($wData['error'] ?? ('exit ' . $wCode . ' stderr=' . substr(trim($wStderr), 0, 300))),
-            [
-                'target' => $target,
-                'supervisor_sha256' => $supervisorSha,
-                'worker_sha256' => $workerSha,
-                'fixtures_sha256' => $fixturesSha,
-                'aux_manifest_sha256' => $auxManifestSha,
-            ]
-        );
-    }
-
-    $obs = $wData['observations'];
-
-    // -------------------------------------------------------------------------
-    // ASSERÇÕES INDEPENDENTES NO PROCESSO DO SUPERVISOR (F05-01..F05-12)
-    // -------------------------------------------------------------------------
     $mObs = $obs['multiplicity'] ?? [];
-    supCheck(
-        ($mObs['events_count'] ?? -1) === 2,
-        'F05-01',
-        'Leitura de save F05 preserva ledger estruturado sem perda nem fabricação'
-    );
-    supCheck(
-        ($mObs['home_red'] ?? -1) === 2 && ($mObs['away_red'] ?? -1) === 1,
-        'F05-02',
-        'Expulsões coletivas (companheiro + protagonista + adversário) contabilizadas corretamente'
-    );
+    supCheck(($mObs['events_count'] ?? -1) === 2, 'F05-01', 'Leitura de save F05 preserva ledger estruturado sem perda nem fabricação');
+    supCheck(($mObs['home_red'] ?? -1) === 2 && ($mObs['away_red'] ?? -1) === 1, 'F05-02', 'Expulsões coletivas (companheiro + protagonista + adversário) contabilizadas corretamente');
     supCheck(
         ($mObs['home_on_field_red_minutes'] ?? null) === [35, 35]
         && ($mObs['reds_api']['home'] ?? null) === [35, 35]
@@ -326,8 +370,7 @@ try {
         'Multiplicidade de expulsões distintas no mesmo minuto preservada ([35,35] vs [35])'
     );
     supCheck(
-        ($mObs['snap_before'] ?? null) === ($mObs['snap_after'] ?? null)
-        && ($mObs['snap_before']['home_red'] ?? -1) === 2,
+        ($mObs['snap_before'] ?? null) === ($mObs['snap_after'] ?? null) && ($mObs['snap_before']['home_red'] ?? -1) === 2,
         'F05-06',
         'Preservação idempotente de contadores coletivos em recálculos repetidos'
     );
@@ -397,11 +440,51 @@ try {
     );
 
     // -------------------------------------------------------------------------
-    // AUDITORIA INDEPENDENTE EM MYSQL DESCARTÁVEL (F05-08, F05-09, F05-10)
-    // Conexão PDO própria do supervisor: valida conteúdo integral, não apenas contagens!
+    // FASES MYSQL CONTROLADAS PELO SUPERVISOR (Unidade B: snapshots completos independentes)
     // -------------------------------------------------------------------------
-    if ($runMysql && $supPdo instanceof PDO) {
-        $dbObs = $obs['mysql'] ?? [];
+    if ($runMysql) {
+        $dbHost = (string)(getenv('DB_HOST') ?: '');
+        $dbPort = (string)(getenv('DB_PORT') ?: '3306');
+        $dbName = (string)(getenv('DB_DATABASE') ?: '');
+        $supDbUser = (string)(getenv('DB_USERNAME') ?: '');
+        $supDbPass = (string)(getenv('DB_PASSWORD') ?: '');
+
+        if ($dbHost !== '127.0.0.1' || !preg_match('/^(rumo_compatible_synthetic|rumo10_disposable_[a-z0-9_]+)$/', $dbName)) {
+            supFail("Banco MySQL não isolado recusado pelo supervisor: host={$dbHost} db={$dbName}");
+        }
+        $supPdo = new PDO(
+            "mysql:host={$dbHost};port={$dbPort};dbname={$dbName};charset=utf8mb4",
+            $supDbUser,
+            $supDbPass,
+            [
+                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                PDO::ATTR_EMULATE_PREPARES => false,
+                PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+            ]
+        );
+        $supPdo->exec("SET time_zone = '+00:00'");
+
+        $email = 'f05-sup-' . bin2hex(random_bytes(5)) . '@example.invalid';
+        $supPdo->prepare('INSERT INTO rumo10_contas(email,senha_hash) VALUES(?,?)')
+            ->execute([$email, password_hash('isolated-only', PASSWORD_DEFAULT)]);
+        $accountId = (int)$supPdo->lastInsertId();
+
+        // Worker recebe credencial de privilégio mínimo (A2) quando fornecida
+        $workerDbEnv = $sanitizedEnv;
+        $workerDbEnv['DB_HOST'] = $dbHost;
+        $workerDbEnv['DB_PORT'] = $dbPort;
+        $workerDbEnv['DB_DATABASE'] = $dbName;
+        $workerDbEnv['DB_USERNAME'] = ($workerDbUser !== '') ? $workerDbUser : $supDbUser;
+        $workerDbEnv['DB_PASSWORD'] = ($workerDbUser !== '') ? $workerDbPass : $supDbPass;
+
+        // FASE 1: criação + comandos originais até finalizar partida
+        $initRes = runWorkerPhase(
+            [PHP_BINARY, $workerScriptCopy, '--target', $workerTarget, '--phase', 'mysql-init', '--account-id', (string)$accountId],
+            $workerDbEnv,
+            $timeoutSec,
+            $workerUser
+        );
+        $dbObs = $initRes['mysql_init'] ?? [];
         $careerId = (int)($dbObs['career_id'] ?? 0);
         $idxDb = (int)($dbObs['match_index'] ?? -1);
         $ownSideDb = (string)($dbObs['own_side'] ?? '');
@@ -410,15 +493,61 @@ try {
         $initialVersion = (int)($dbObs['initial_version'] ?? -1);
         $finalVersion = (int)($dbObs['final_version'] ?? -1);
         $commandKeys = is_array($dbObs['command_keys'] ?? null) ? $dbObs['command_keys'] : [];
+        $lastKey = $commandKeys !== [] ? (string)$commandKeys[count($commandKeys) - 1] : '';
 
-        // 1. Audita rumo10_carreiras + rumo10_universos diretamente no MySQL
-        $qCar = $supPdo->prepare('SELECT id, conta_id, nome, posicao, clube, versao, etapa FROM rumo10_carreiras WHERE id = ?');
-        $qCar->execute([$careerId]);
-        $carRow = $qCar->fetch();
+        // SNAPSHOT #1 (diretamente via PDO independente do supervisor após o comando original)
+        $snapOriginal = captureFullDbSnapshot($supPdo, $careerId);
 
-        $qUni = $supPdo->prepare('SELECT estado_json FROM rumo10_universos WHERE carreira_id = ?');
-        $qUni->execute([$careerId]);
-        $uniRaw = (string)$qUni->fetchColumn();
+        // FASE 2: replay com mesma command_key
+        $replayRes = runWorkerPhase(
+            [
+                PHP_BINARY, $workerScriptCopy, '--target', $workerTarget,
+                '--phase', 'mysql-replay', '--account-id', (string)$accountId,
+                '--command-key', $lastKey, '--version', (string)($finalVersion - 1),
+            ],
+            $workerDbEnv,
+            $timeoutSec,
+            $workerUser
+        );
+        $replayedVersion = (int)($replayRes['mysql_replay']['replayed_version'] ?? -1);
+
+        // SNAPSHOT #2 (diretamente via PDO independente do supervisor após o replay)
+        $snapAfterReplay = captureFullDbSnapshot($supPdo, $careerId);
+
+        // FASE 3: tentativa com versão obsoleta e nova command_key
+        $staleKey = hash('sha256', "f05-oracle-stale-{$accountId}-" . bin2hex(random_bytes(4)));
+        $staleRes = runWorkerPhase(
+            [
+                PHP_BINARY, $workerScriptCopy, '--target', $workerTarget,
+                '--phase', 'mysql-stale', '--account-id', (string)$accountId,
+                '--command-key', $staleKey, '--version', (string)($finalVersion - 1),
+            ],
+            $workerDbEnv,
+            $timeoutSec,
+            $workerUser
+        );
+        $staleRejected = (bool)($staleRes['mysql_stale']['stale_rejected'] ?? false);
+        $staleErrClass = (string)($staleRes['mysql_stale']['stale_error_class'] ?? '');
+
+        // SNAPSHOT #3 (diretamente via PDO independente do supervisor após a tentativa obsoleta)
+        $snapAfterStale = captureFullDbSnapshot($supPdo, $careerId);
+
+        // FASE 4: recarga da carreira pelo worker
+        $reloadRes = runWorkerPhase(
+            [
+                PHP_BINARY, $workerScriptCopy, '--target', $workerTarget,
+                '--phase', 'mysql-reload', '--account-id', (string)$accountId,
+                '--match-index', (string)$idxDb,
+            ],
+            $workerDbEnv,
+            $timeoutSec,
+            $workerUser
+        );
+        $reloadedObs = $reloadRes['mysql_reload'] ?? [];
+
+        // Validação semântica de F05-08 sobre Snapshot #1 (conteúdo integral de carreira, universo, partida e recarga)
+        $carRow = $snapOriginal['tables']['rumo10_carreiras'];
+        $uniRaw = (string)($snapOriginal['tables']['rumo10_universos']['estado_json'] ?? '');
         $uni = $uniRaw !== '' ? json_decode($uniRaw, true) : null;
         $uniMatch = (is_array($uni) && isset($uni['matches'][$idxDb]) && is_array($uni['matches'][$idxDb]))
             ? $uni['matches'][$idxDb]
@@ -438,15 +567,12 @@ try {
                 break;
             }
         }
-
         $uniOnFieldMins = is_array($uniMatch[$ownSideDb . '_on_field_red_minutes'] ?? null)
             ? array_values(array_map('intval', $uniMatch[$ownSideDb . '_on_field_red_minutes']))
             : [];
-        $reloadedOnFieldMins = is_array($dbObs['reloaded_reds_api'][$ownSideDb] ?? null)
-            ? array_values(array_map('intval', $dbObs['reloaded_reds_api'][$ownSideDb]))
+        $reloadedOnFieldMins = is_array($reloadedObs['reloaded_reds_api'][$ownSideDb] ?? null)
+            ? array_values(array_map('intval', $reloadedObs['reloaded_reds_api'][$ownSideDb]))
             : [];
-        $uniAtRedMinCount = count(array_filter($uniOnFieldMins, static fn(int $m): bool => $m === $redMinDb));
-        $reloadedAtRedMinCount = count(array_filter($reloadedOnFieldMins, static fn(int $m): bool => $m === $redMinDb));
 
         $f08Ok = is_array($carRow)
             && (int)$carRow['conta_id'] === $accountId
@@ -462,8 +588,7 @@ try {
             && !empty($uniMatch['disciplinary_processed'])
             && (int)($uniMatch[$ownSideDb . '_red'] ?? -1) >= 2
             && (int)($uniMatch[$ownSideDb . '_red'] ?? -1) === count($uniOnFieldMins)
-            && $uniAtRedMinCount === 2
-            && $reloadedAtRedMinCount === 2
+            && count(array_filter($uniOnFieldMins, static fn(int $m): bool => $m === $redMinDb)) === 2
             && $uniOnFieldMins === $reloadedOnFieldMins
             && $uniHasTeammateEvent
             && (int)($uniMatch['stats']['red_cards'] ?? 0) === 1
@@ -471,34 +596,29 @@ try {
             && (int)($uniMatch['exited_minute'] ?? -1) === $redMinDb
             && ($uniMatch['participation_state'] ?? '') === 'SENT_OFF';
 
-        supCheck(
-            $f08Ok,
-            'F05-08',
-            'Auditoria independente MySQL: carreira, universo, partida finalizada, evento disciplinar e multiplicidade preservados integralmente'
-        );
+        supCheck($f08Ok, 'F05-08', 'Auditoria independente MySQL: carreira, universo, partida finalizada, evento disciplinar e multiplicidade preservados integralmente');
 
-        // 2. Audita idempotência de replay, rejeição de versão obsoleta e imutabilidade de estado/contagens
-        $actualUniSha = hash('sha256', $uniRaw);
-        $f09Ok = (int)($dbObs['replayed_version'] ?? -1) === $finalVersion
-            && ($dbObs['stale_rejected'] ?? false) === true
-            && ($dbObs['stale_error_class'] ?? '') === 'InvalidArgumentException'
-            && ($dbObs['pre_replay_sha256'] ?? '') !== ''
-            && ($dbObs['pre_replay_sha256'] ?? '') === ($dbObs['post_replay_sha256'] ?? '')
-            && ($dbObs['pre_replay_sha256'] ?? '') === ($dbObs['post_stale_sha256'] ?? '')
-            && ($dbObs['pre_replay_sha256'] ?? '') === $actualUniSha
-            && ($dbObs['pre_replay_counts'] ?? null) === ($dbObs['post_replay_counts'] ?? null)
-            && ($dbObs['pre_replay_counts'] ?? null) === ($dbObs['post_stale_counts'] ?? null);
-
+        // F05-09: Imutabilidade integral de conteúdo (todas as 5 tabelas) entre Snap #1, Snap #2 (pós-replay) e Snap #3 (pós-stale)
+        $replayImmutable = $snapAfterReplay['canonical_sha256'] === $snapOriginal['canonical_sha256']
+            && $snapAfterReplay['table_hashes'] === $snapOriginal['table_hashes'];
+        $staleImmutable = $snapAfterStale['canonical_sha256'] === $snapOriginal['canonical_sha256']
+            && $snapAfterStale['table_hashes'] === $snapOriginal['table_hashes'];
+        $f09Detail = [
+            'replayedVersionOk' => ($replayedVersion === $finalVersion),
+            'staleRejectedOk' => ($staleRejected && $staleErrClass === 'InvalidArgumentException'),
+            'replayImmutable' => $replayImmutable,
+            'staleImmutable' => $staleImmutable,
+            'diffReplayTables' => array_keys(array_diff_assoc($snapAfterReplay['table_hashes'], $snapOriginal['table_hashes'])),
+            'diffStaleTables' => array_keys(array_diff_assoc($snapAfterStale['table_hashes'], $snapOriginal['table_hashes'])),
+        ];
         supCheck(
-            $f09Ok,
+            $f09Detail['replayedVersionOk'] && $f09Detail['staleRejectedOk'] && $replayImmutable && $staleImmutable,
             'F05-09',
-            'Idempotência de replay, rejeição de versão obsoleta e imutabilidade exata de estado e tabelas confirmadas externamente'
+            'Imutabilidade integral das 5 tabelas (conteúdo e hashes canônicos) após replay e versão obsoleta :: ' . json_encode($f09Detail)
         );
 
-        // 3. Audita conteúdo semântico integral de rumo10_decisoes, rumo10_f01_outbox e rumo10_f01_respostas
-        $qDec = $supPdo->prepare('SELECT id, chave, comando, request_hash, versao_anterior, resultado_json FROM rumo10_decisoes WHERE carreira_id = ? ORDER BY id ASC');
-        $qDec->execute([$careerId]);
-        $decRows = $qDec->fetchAll();
+        // F05-10: Validação semântica integral de rumo10_decisoes, rumo10_f01_respostas e rumo10_f01_outbox (Snapshot #1)
+        $decRows = $snapOriginal['tables']['rumo10_decisoes'];
         $decKeys = array_column($decRows, 'chave');
         $decNoDup = count($decKeys) === count(array_unique($decKeys));
         $decFirstRes = isset($decRows[0]['resultado_json']) ? json_decode((string)$decRows[0]['resultado_json'], true) : null;
@@ -509,9 +629,7 @@ try {
             && is_array($decFirstRes);
         $decExactCount = count($decRows) === $expectedSteps;
 
-        $qResp = $supPdo->prepare('SELECT chave, command_uid, request_hash, versao_anterior, versao_resultante, resposta_json FROM rumo10_f01_respostas WHERE carreira_id = ? ORDER BY versao_resultante ASC');
-        $qResp->execute([$careerId]);
-        $respRows = $qResp->fetchAll();
+        $respRows = $snapOriginal['tables']['rumo10_f01_respostas'];
         $respKeys = array_column($respRows, 'chave');
         $respUids = array_column($respRows, 'command_uid');
         $respNoDup = count($respKeys) === count(array_unique($respKeys))
@@ -528,6 +646,7 @@ try {
             && ($firstRespBody['command_uid'] ?? '') === ($respRows[0]['command_uid'] ?? '')
             && (int)($firstRespBody['versao_resultante'] ?? -1) === ($initialVersion + 1)
             && is_array($firstRespBody['game_state'] ?? null);
+
         $lastRespRow = $respRows !== [] ? $respRows[count($respRows) - 1] : null;
         $lastRespBody = is_array($lastRespRow) ? json_decode((string)$lastRespRow['resposta_json'], true) : null;
         $lastRespState = is_array($lastRespBody['game_state'] ?? null) ? $lastRespBody['game_state'] : [];
@@ -549,10 +668,7 @@ try {
             && $lastRespMins === $uniOnFieldMins
             && count(array_filter($lastRespMins, static fn(int $m): bool => $m === $redMinDb)) === 2;
 
-        // Outbox F01: valida conteúdo semântico completo — REJEITA matches=[] mesmo com chaves e total_eventos preservados!
-        $qOut = $supPdo->prepare('SELECT id, command_uid, chave, total_eventos, payload_json, estado FROM rumo10_f01_outbox WHERE carreira_id = ? ORDER BY id ASC');
-        $qOut->execute([$careerId]);
-        $outRows = $qOut->fetchAll();
+        $outRows = $snapOriginal['tables']['rumo10_f01_outbox'];
         $outKeys = array_column($outRows, 'chave');
         $outUids = array_column($outRows, 'command_uid');
         $outNoDup = count($outKeys) === count(array_unique($outKeys))
@@ -561,11 +677,11 @@ try {
         foreach ($outRows as $oRow) {
             $payload = json_decode((string)($oRow['payload_json'] ?? ''), true);
             if (!is_array($payload)) {
-                continue;
+                $outSemanticOk = false;
+                break;
             }
             $matches = $payload['matches'] ?? null;
             if (!is_array($matches) || count($matches) < 1) {
-                // Rejeita explicitamente outbox com matches=[]!
                 $outSemanticOk = false;
                 break;
             }
@@ -585,20 +701,17 @@ try {
                 && (int)($firstApp['carreira_id'] ?? 0) === $careerId
                 && ($firstApp['estado_participacao'] ?? '') === 'SENT_OFF'
                 && (int)($firstApp['minuto_saida'] ?? -1) === $redMinDb;
-            if ($rowValid) {
-                $outSemanticOk = true;
-            } else {
+            if (!$rowValid) {
                 $outSemanticOk = false;
                 break;
             }
+            $outSemanticOk = true;
         }
 
         $f10Detail = [
             'decNoDup' => $decNoDup,
             'decFirstOk' => $decFirstOk,
             'decExactCount' => $decExactCount,
-            'decCount' => count($decRows),
-            'expectedSteps' => $expectedSteps,
             'respNoDup' => $respNoDup,
             'respExactCount' => $respExactCount,
             'respFirstOk' => $respFirstOk,
@@ -612,7 +725,7 @@ try {
             && $respNoDup && $respExactCount && $respFirstOk && $respLastOk
             && count($outRows) >= 1 && $outNoDup && $outSemanticOk,
             'F05-10',
-            'Validação semântica integral de rumo10_decisoes, rumo10_f01_respostas e rumo10_f01_outbox (matches[] não vazio, aparência SENT_OFF e zero duplicações) :: ' . json_encode($f10Detail)
+            'Validação semântica integral de rumo10_decisoes, rumo10_f01_respostas e rumo10_f01_outbox :: ' . json_encode($f10Detail)
         );
     }
 } catch (Throwable $e) {
@@ -622,6 +735,7 @@ try {
         'worker_sha256' => $workerSha,
         'fixtures_sha256' => $fixturesSha,
         'aux_manifest_sha256' => $auxManifestSha,
+        'os_isolation' => $osIsolationInfo,
         'checks' => $checks,
     ]);
 } finally {
@@ -638,6 +752,7 @@ echo json_encode([
     'ok' => $ok,
     'contract' => 'rumo10-discipline-f05-v1',
     'supervisor_isolated' => true,
+    'os_isolation' => $osIsolationInfo,
     'target' => $target,
     'mysql_verified' => $runMysql,
     'supervisor_sha256' => $supervisorSha,
