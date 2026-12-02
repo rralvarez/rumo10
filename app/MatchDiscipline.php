@@ -148,7 +148,7 @@ final class MatchDiscipline {
                     $baseline[$ownSide . '_red'] = $pRed;
                 }
             }
-            if (!empty($m['team_reduced']) && ($m['expulsion_on_field'] ?? null) !== false) {
+            if (!empty($m['team_reduced']) && ($m['expulsion_on_field'] ?? null) !== false && !$inferred['conflict']) {
                 $baseline['legacy_on_field_red'] = [
                     'side' => $ownSide,
                     'minute' => max(0, (int)($m['red_card_minute'] ?? 0)),
@@ -207,25 +207,33 @@ final class MatchDiscipline {
             'away_red' => (int)($base['away_red'] ?? 0),
         ];
         $onFieldRedMinutes = ['home' => [], 'away' => []];
+        $hasProtagLegacyOnFieldRed = false;
         if (isset($base['legacy_on_field_red']) && is_array($base['legacy_on_field_red'])) {
             $lSide = (($base['legacy_on_field_red']['side'] ?? 'home') === 'away') ? 'away' : 'home';
             $onFieldRedMinutes[$lSide][] = max(0, (int)($base['legacy_on_field_red']['minute'] ?? 0));
+            $hasProtagLegacyOnFieldRed = true;
         }
         $accountedProtagY = (int)($base['protagonist_yellow'] ?? 0);
         $accountedProtagR = (int)($base['protagonist_red'] ?? 0);
         $hasProtagStructuredOnFieldRed = false;
+        $hasProtagStructuredOffFieldRed = false;
 
         $seenEventIds = [];
+        $seenOccKeys = [];
         foreach ($m['disciplinary_events'] as $ev) {
             if (!is_array($ev)) {
                 continue;
             }
             $eid = (string)($ev['id'] ?? '');
-            if ($eid !== '' && isset($seenEventIds[$eid])) {
+            $occ = (string)($ev['occurrence_key'] ?? '');
+            if (($eid !== '' && isset($seenEventIds[$eid])) || ($occ !== '' && isset($seenOccKeys[$occ]))) {
                 continue;
             }
             if ($eid !== '') {
                 $seenEventIds[$eid] = true;
+            }
+            if ($occ !== '') {
+                $seenOccKeys[$occ] = true;
             }
             $side = ($ev['side'] ?? 'home') === 'away' ? 'away' : 'home';
             $actor = (string)($ev['actor'] ?? '');
@@ -240,6 +248,8 @@ final class MatchDiscipline {
                 if (!empty($ev['on_field'])) {
                     $onFieldRedMinutes[$side][] = max(0, (int)($ev['minute'] ?? 0));
                     if ($actor === 'protagonist') $hasProtagStructuredOnFieldRed = true;
+                } elseif ($actor === 'protagonist') {
+                    $hasProtagStructuredOffFieldRed = true;
                 }
             } elseif ($card === 'direct_red') {
                 $counts[$side . '_red']++;
@@ -247,11 +257,15 @@ final class MatchDiscipline {
                 if (!empty($ev['on_field'])) {
                     $onFieldRedMinutes[$side][] = max(0, (int)($ev['minute'] ?? 0));
                     if ($actor === 'protagonist') $hasProtagStructuredOnFieldRed = true;
+                } elseif ($actor === 'protagonist') {
+                    $hasProtagStructuredOffFieldRed = true;
                 }
             }
         }
 
-        // F05-AUD-05-01: reconcilia alterações disciplinares feitas por writer anterior (sem disciplinary_events)
+        // F05-AUD-05-02: deduplicação estrita por identidade e proveniência (nunca pelo minuto).
+        // Evidência individual externa do protagonista entra somente se ainda não representada
+        // em evento estruturado do protagonista nem na baseline legada, e sem conflito contraditório.
         $ownSide = (string)($m['protagonist_side'] ?? (($g !== null && !empty($g['club'])) ? self::protagonistSide($g, $m) : ''));
         if ($ownSide !== '') {
             $proven = self::inferProvenProtagonistCards($m);
@@ -263,11 +277,14 @@ final class MatchDiscipline {
             if ($extDeltaR > 0) {
                 $counts[$ownSide . '_red'] += $extDeltaR;
             }
-            if (!$hasProtagStructuredOnFieldRed && !empty($m['team_reduced']) && ($m['expulsion_on_field'] ?? null) !== false) {
-                $extRedMin = max(0, (int)($m['red_card_minute'] ?? 0));
-                if (!in_array($extRedMin, $onFieldRedMinutes[$ownSide], true)) {
-                    $onFieldRedMinutes[$ownSide][] = $extRedMin;
-                }
+            $hasExternalProtagOnFieldRed = !$hasProtagStructuredOnFieldRed
+                && !$hasProtagStructuredOffFieldRed
+                && !$hasProtagLegacyOnFieldRed
+                && !$proven['conflict']
+                && !empty($m['team_reduced'])
+                && ($m['expulsion_on_field'] ?? null) !== false;
+            if ($hasExternalProtagOnFieldRed) {
+                $onFieldRedMinutes[$ownSide][] = max(0, (int)($m['red_card_minute'] ?? 0));
             }
         }
 
@@ -283,46 +300,46 @@ final class MatchDiscipline {
 
     /**
      * Retorna os minutos ordenados de expulsões em campo por equipe (home/away),
-     * preservando retrocompatibilidade com partidas legadas (inclusive após inicialização do ledger em andamento).
+     * preservando multiplicidade de expulsões distintas no mesmo minuto (F05-AUD-05-02)
+     * e retrocompatibilidade com partidas legadas.
      *
      * @return array{home:list<int>,away:list<int>}
      */
     public static function onFieldRedMinutes(array $m, ?string $protagonistClub = null): array {
         $out = ['home' => [], 'away' => []];
-        $hasStructured = array_key_exists('home_on_field_red_minutes', $m)
-            || array_key_exists('away_on_field_red_minutes', $m)
-            || (isset($m['disciplinary_events']) && is_array($m['disciplinary_events']));
-        if ($hasStructured) {
-            if (!array_key_exists('home_on_field_red_minutes', $m) && isset($m['disciplinary_events'])) {
-                $copy = $m;
-                self::syncCollectiveCounters($copy);
-                $out['home'] = array_values(array_map('intval', $copy['home_on_field_red_minutes'] ?? []));
-                $out['away'] = array_values(array_map('intval', $copy['away_on_field_red_minutes'] ?? []));
-            } else {
-                $out['home'] = array_values(array_map('intval', $m['home_on_field_red_minutes'] ?? []));
-                $out['away'] = array_values(array_map('intval', $m['away_on_field_red_minutes'] ?? []));
-            }
+        $hasLedger = isset($m['disciplinary_events']) && is_array($m['disciplinary_events']);
+        if ($hasLedger) {
+            // Fonte única de verdade: projeta por identidade e proveniência a partir de baseline + ledger + evidência externa
+            $copy = $m;
+            $gHint = ($protagonistClub !== null && $protagonistClub !== '') ? ['club' => $protagonistClub] : null;
+            self::syncCollectiveCounters($copy, $gHint);
+            $out['home'] = array_values(array_map('intval', $copy['home_on_field_red_minutes'] ?? []));
+            $out['away'] = array_values(array_map('intval', $copy['away_on_field_red_minutes'] ?? []));
+            return $out;
         }
 
-        // B01: preserva fallback de team_reduced + red_card_minute se ainda não representado nos minutos estruturados
-        if (!empty($m['team_reduced']) && ($m['expulsion_on_field'] ?? null) !== false && $protagonistClub !== null && $protagonistClub !== '') {
+        $hasExplicitArrays = array_key_exists('home_on_field_red_minutes', $m)
+            || array_key_exists('away_on_field_red_minutes', $m);
+        if ($hasExplicitArrays) {
+            $out['home'] = array_values(array_map('intval', $m['home_on_field_red_minutes'] ?? []));
+            $out['away'] = array_values(array_map('intval', $m['away_on_field_red_minutes'] ?? []));
+            sort($out['home']);
+            sort($out['away']);
+            return $out;
+        }
+
+        // Fallback legado puro (sem ledger nem arrays estruturados)
+        $ownSide = (string)($m['protagonist_side'] ?? '');
+        if ($ownSide === '' && $protagonistClub !== null && $protagonistClub !== '') {
             $ownSide = (($m['home'] ?? '') === $protagonistClub) ? 'home' : 'away';
-            $redMin = max(0, (int)($m['red_card_minute'] ?? 0));
-            $hasProtagStructuredRed = false;
-            foreach (($m['disciplinary_events'] ?? []) as $ev) {
-                if (is_array($ev)
-                    && ($ev['actor'] ?? '') === 'protagonist'
-                    && in_array($ev['card'] ?? null, ['second_yellow', 'direct_red'], true)
-                    && !empty($ev['on_field'])
-                ) {
-                    $hasProtagStructuredRed = true;
-                    break;
-                }
-            }
-            if (!$hasProtagStructuredRed && !in_array($redMin, $out[$ownSide], true)) {
-                $out[$ownSide][] = $redMin;
-                sort($out[$ownSide]);
-            }
+        }
+        if ($ownSide !== ''
+            && !empty($m['team_reduced'])
+            && ($m['expulsion_on_field'] ?? null) !== false
+            && self::classifyExpulsion($m)['outcome'] !== 'conflict'
+        ) {
+            $out[$ownSide][] = max(0, (int)($m['red_card_minute'] ?? 0));
+            sort($out[$ownSide]);
         }
         return $out;
     }
