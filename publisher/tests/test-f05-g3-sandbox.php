@@ -2,9 +2,15 @@
 declare(strict_types=1);
 
 /**
- * Ensaios obrigatórios A–H + NEG-E + NEG-G contra o Publisher G3 REAL em sandbox (P1-03).
+ * Suíte contratual da biblioteca Publisher G3 real com hooks simulados (P1-03 / Unidade C).
  *
- * Não modifica nenhuma biblioteca de publisher/lib/, política privada ou ambiente de produção.
+ * Classificação e escopo:
+ * - Exercita a biblioteca real Rumo\Publisher\Publisher em sandbox local com hooks simulados.
+ * - O Ensaio H utiliza arquivo JSON sintético em storage/saves/ (não carreira real em MySQL);
+ *   as provas independentes de recuperação real em MySQL encontram-se registradas em G2-R2, G2-R3 e AUD-001.
+ * - O Publisher G3 valida presença/ausência de contratos e integridade de pacote, mas NÃO detecta
+ *   autonomamente um writer antigo que declare falsamente rumo10-discipline-f05-v1 (garantia do produtor confiável).
+ * - Não modifica nenhuma biblioteca de publisher/lib/, política privada ou ambiente de produção.
  */
 
 require_once dirname(__DIR__) . '/lib/Publisher.php';
@@ -383,7 +389,7 @@ try {
         ($resH['state'] ?? '') === 'validated'
         && $saveStillIntact
         && str_contains((string)file_get_contents($root . '/current/app/MatchDiscipline.php'), 'f05-forward-recovery'),
-        'ENSAIO-H: Recuperação forward F05 sucede no G3 real preservando saves e registros F01'
+        'ENSAIO-H: Recuperação forward F05 sucede na biblioteca G3 real preservando arquivo sintético em storage/saves/'
     );
 } finally {
     removeTreeG3($root);

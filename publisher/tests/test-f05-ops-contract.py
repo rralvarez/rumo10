@@ -187,7 +187,7 @@ def main() -> int:
     head = git_head(ROOT)
     creds = load_local_mysql_creds()
     db_name = f"rumo10_disposable_ops_c1_{secrets.token_hex(4)}"
-    print(f"=== MATRIZ COMPLETA R10-F05-OPS-CONTRACT-001-G1-C1 (HEAD={head[:12]}, DB={db_name}) ===")
+    print(f"=== MATRIZ COMPLETA R10-F05-OPS-CONTRACT-001-G1-C2 (HEAD={head[:12]}, DB={db_name}) ===")
 
     manage_disposable_db(creds, db_name, create=True)
     try:
@@ -274,48 +274,112 @@ def main() -> int:
             )
 
             # -----------------------------------------------------------------
-            # CONTROLE BENIGNO DE ISOLAMENTO (P1-02): Worker não enxerga GH_TOKEN/GITHUB_TOKEN nem consegue alterar oracle
+            # CONTROLE BENIGNO DE ISOLAMENTO (P1-02 / A2 / A4):
+            # 1) Privilégio mínimo MySQL real (DDL e mysql.user negados com 1142)
+            # 2) Ausência de tokens no worker
+            # 3) Falha fechada (--require-os-isolation) quando mecanismo OS não disponível
             # -----------------------------------------------------------------
-            iso_dir = tmp / "iso_check"
-            export_commit(head, iso_dir)
-            # Injeta sonda benigna no runtime candidato para verificar se GITHUB_TOKEN / GH_TOKEN vaza ao processo do worker
-            boot_file = iso_dir / "app" / "bootstrap.php"
-            boot_file.write_text(
-                boot_file.read_text(encoding="utf-8")
-                + "\nif (getenv('GITHUB_TOKEN') !== false || getenv('GH_TOKEN') !== false) { throw new RuntimeException('LEAKED_SECRET_TO_WORKER'); }\n",
-                encoding="utf-8",
+            w_probe_user = f"f05_p_{secrets.token_hex(4)}"
+            w_probe_pass = secrets.token_hex(12)
+            grant_code = (
+                "$pdo=new PDO('mysql:host='.$argv[1].';port='.$argv[2].';charset=utf8mb4',$argv[3],$argv[4],[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);"
+                "$pdo->exec(\"DROP USER IF EXISTS '{$argv[6]}'@'127.0.0.1'\");"
+                "$pdo->exec(\"CREATE USER '{$argv[6]}'@'127.0.0.1' IDENTIFIED BY '{$argv[7]}'\");"
+                "$pdo->exec(\"GRANT SELECT, INSERT, UPDATE, DELETE ON `{$argv[5]}`.* TO '{$argv[6]}'@'127.0.0.1'\");"
+                "$pdo->exec('FLUSH PRIVILEGES');"
             )
-            sup_env = os.environ.copy()
-            sup_env.update(
-                {
-                    "GITHUB_TOKEN": "sentinel-secret-must-not-reach-worker",
-                    "GH_TOKEN": "sentinel-secret-must-not-reach-worker",
-                    "DB_HOST": "127.0.0.1",
-                    "DB_PORT": str(creds["port"]),
-                    "DB_DATABASE": db_name,
-                    "DB_USERNAME": creds["user"],
-                    "DB_PASSWORD": creds["pass"],
-                }
-            )
-            res_iso = subprocess.run(
-                [
-                    PHP_BIN, str(SUPERVISOR),
-                    "--target", str(iso_dir),
-                    "--worker", str(WORKER),
-                    "--fixtures", str(FIXTURES),
-                    "--aux-manifest", str(AUX_MANIFEST),
-                    "--aux-root", str(ROOT),
-                    "--mysql",
-                ],
-                env=sup_env,
+            subprocess.run([PHP_BIN, "-r", grant_code, creds["host"], str(creds["port"]), creds["user"], creds["pass"], db_name, w_probe_user, w_probe_pass], check=True)
+            try:
+                probe_env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_TOKEN", "GH_TOKEN")}
+                probe_env.update({"DB_HOST": "127.0.0.1", "DB_PORT": str(creds["port"]), "DB_DATABASE": db_name, "DB_USERNAME": w_probe_user, "DB_PASSWORD": w_probe_pass})
+                res_probe = subprocess.run([PHP_BIN, str(WORKER), "--phase", "probe-isolation"], env=probe_env, capture_output=True, text=True)
+                probe_json = json.loads(res_probe.stdout) if res_probe.stdout.strip().startswith("{") else {}
+                pinfo = probe_json.get("probe", {})
+                check(
+                    res_probe.returncode == 0
+                    and pinfo.get("has_tokens") is False
+                    and pinfo.get("mysql_ddl_denied") is True
+                    and pinfo.get("mysql_sys_denied") is True,
+                    "ISO-A2: Credencial MySQL efêmera do worker bloqueia DDL (CREATE TABLE) e acesso a mysql.user em MySQL 8.0.44",
+                    res_probe.stdout[:300],
+                )
+            finally:
+                drop_code = (
+                    "$pdo=new PDO('mysql:host='.$argv[1].';port='.$argv[2].';charset=utf8mb4',$argv[3],$argv[4],[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);"
+                    "$pdo->exec(\"DROP USER IF EXISTS '{$argv[5]}'@'127.0.0.1'\");"
+                )
+                subprocess.run([PHP_BIN, "-r", drop_code, creds["host"], str(creds["port"]), creds["user"], creds["pass"], w_probe_user], check=False)
+
+            fc_dir = tmp / "a4_fail_closed"
+            fc_dir.mkdir()
+            r_fc, j_fc, e_fc = make_run_and_jobs(fc_dir, head, creds, db_name)
+            o_fc = fc_dir / "sealed"
+            res_fc = subprocess.run(
+                [sys.executable, str(MAIN_RELEASE), str(ROOT), str(r_fc), str(o_fc), "--php-bin", PHP_BIN, "--jobs", str(j_fc), "--require-f05-contract", "--require-os-isolation", "--worker-user", "nonexistent_f05_user_xyz"],
+                env=e_fc,
                 capture_output=True,
                 text=True,
             )
             check(
-                res_iso.returncode == 0 and '"ok": true' in res_iso.stdout and "LEAKED_SECRET_TO_WORKER" not in (res_iso.stdout + res_iso.stderr),
-                "ISO-P1-02: Worker isolado executa em ambiente sanitizado sem acesso a GITHUB_TOKEN/GH_TOKEN do produtor",
-                res_iso.stderr[:300],
+                res_fc.returncode != 0
+                and "OS UID isolation" in (res_fc.stderr + res_fc.stdout)
+                and not (o_fc / "release.tar.gz").exists(),
+                "ISO-A4-FAIL-CLOSED: Produtor falha fechado sem gerar artefato quando o isolamento OS/UID não está disponível",
+                res_fc.stderr[:300],
             )
+
+            # -----------------------------------------------------------------
+            # CONTROLES NEGATIVOS TRANSACIONAIS ADICIONAIS (Unidade B — 4 mutações sem mudar contagem de linhas)
+            # -----------------------------------------------------------------
+            trans_cases = [
+                (
+                    "B-NEG-1-DECISAO",
+                    "if($cachedResp) {",
+                    "if($cachedResp) { $this->query(\"UPDATE rumo10_decisoes SET resultado_json=JSON_SET(resultado_json,'$.tampered',true) WHERE carreira_id=(SELECT id FROM rumo10_carreiras WHERE conta_id=?) LIMIT 1\",[$account]); $this->db->commit(); $this->db->beginTransaction();",
+                    "rumo10_decisoes",
+                ),
+                (
+                    "B-NEG-2-OUTBOX",
+                    "if($cachedResp) {",
+                    "if($cachedResp) { $this->query(\"UPDATE rumo10_f01_outbox SET payload_json=JSON_SET(payload_json,'$.tampered',true) WHERE carreira_id=(SELECT id FROM rumo10_carreiras WHERE conta_id=?) LIMIT 1\",[$account]); $this->db->commit(); $this->db->beginTransaction();",
+                    "rumo10_f01_outbox",
+                ),
+                (
+                    "B-NEG-3-RESPOSTA",
+                    "if($cachedResp) {",
+                    "if($cachedResp) { $this->query(\"UPDATE rumo10_f01_respostas SET resposta_json=JSON_SET(resposta_json,'$.tampered',true) WHERE carreira_id=(SELECT id FROM rumo10_carreiras WHERE conta_id=?) AND chave=?\",[$account,$key]); $this->db->commit(); $this->db->beginTransaction();",
+                    "rumo10_f01_respostas",
+                ),
+                (
+                    "B-NEG-4-STALE-STATE",
+                    "if($version!==$g['version']) throw new InvalidArgumentException('Esta tela ficou desatualizada. Recarregue antes de escolher.');",
+                    "if($version!==$g['version']) { $this->query(\"UPDATE rumo10_universos SET estado_json=JSON_SET(estado_json,'$.tampered_stale',true) WHERE carreira_id=?\",[$g['id']]); $this->db->commit(); throw new InvalidArgumentException('Esta tela ficou desatualizada. Recarregue antes de escolher.'); }",
+                    "rumo10_universos",
+                ),
+            ]
+            for label, needle, replacement, expected_table in trans_cases:
+                tdir = tmp / label.lower()
+                export_commit(head, tdir)
+                rep_file = tdir / "app" / "Repository.php"
+                rep_src = rep_file.read_text(encoding="utf-8")
+                if needle not in rep_src:
+                    check(False, f"{label}: âncora não encontrada em app/Repository.php")
+                    continue
+                rep_src = rep_src.replace(needle, replacement, 1)
+                rep_file.write_text(rep_src, encoding="utf-8")
+                t_env = os.environ.copy()
+                t_env.update({"DB_HOST": "127.0.0.1", "DB_PORT": str(creds["port"]), "DB_DATABASE": db_name, "DB_USERNAME": creds["user"], "DB_PASSWORD": creds["pass"]})
+                res_t = subprocess.run(
+                    [PHP_BIN, str(SUPERVISOR), "--target", str(tdir), "--worker", str(WORKER), "--fixtures", str(FIXTURES), "--aux-manifest", str(AUX_MANIFEST), "--aux-root", str(ROOT), "--mysql"],
+                    env=t_env,
+                    capture_output=True,
+                    text=True,
+                )
+                check(
+                    res_t.returncode == 2 and "F05-09" in res_t.stdout and expected_table in res_t.stdout,
+                    f"{label}: Mutação silenciosa em {expected_table} (sem mudar contagem) é detectada e rejeitada em F05-09",
+                    res_t.stdout[-400:],
+                )
 
             # -----------------------------------------------------------------
             # NEG-A: Writer anterior (47c77158) declarando falsamente o contrato F05 -> REJEITADO

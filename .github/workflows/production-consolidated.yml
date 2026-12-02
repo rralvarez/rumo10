@@ -119,7 +119,7 @@ jobs:
           path: source
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: f9d18403eddf2edecd05dd8f95c7fc3404606b01
+          ref: d66bbc1ae910f8afd337a886677fd0bc6ee7848e
           persist-credentials: false
           path: trusted
       - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
@@ -142,7 +142,7 @@ jobs:
           DB_DATABASE: rumo_compatible_synthetic
           DB_USERNAME: root
           DB_PASSWORD: synthetic-ci-only
-        run: python trusted/publisher/bin/main-release.py source /tmp/run.json "/tmp/sealed-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --jobs /tmp/jobs.json --require-f05-contract
+        run: python trusted/publisher/bin/main-release.py source /tmp/run.json "/tmp/sealed-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --jobs /tmp/jobs.json --require-f05-contract --require-os-isolation --worker-user nobody
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: release-rumo10-${{ github.sha }}
