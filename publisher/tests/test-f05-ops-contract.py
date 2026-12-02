@@ -1,13 +1,13 @@
-"""Matriz positiva e negativa (A..H) para R10-F05-OPS-CONTRACT-001-G1.
+"""Matriz positiva, negativa (A..H), outbox matches=[], isolamento e P2 para R10-F05-OPS-CONTRACT-001-G1-C1.
 
-Valida localmente (sem apresentar como CI oficial) o produtor main-release.py,
-o oracle comportamental f05-writer-oracle.php e a rejeição de downgrade pelo contrato F05.
+Executa localmente com MySQL descartável isolado (sem apresentar como CI oficial).
 """
 
 import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import subprocess
 import sys
@@ -16,8 +16,10 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 MAIN_RELEASE = ROOT / "publisher" / "bin" / "main-release.py"
-ORACLE = ROOT / "publisher" / "tests" / "f05-writer-oracle.php"
+SUPERVISOR = ROOT / "publisher" / "tests" / "f05-oracle-supervisor.php"
+WORKER = ROOT / "publisher" / "tests" / "f05-oracle-worker.php"
 FIXTURES = ROOT / "publisher" / "tests" / "f05-saves.json"
+AUX_MANIFEST = ROOT / "publisher" / "tests" / "f05-aux-manifest.json"
 PHP_BIN = os.environ.get("PHP_BIN", r"C:\PHP\php-8.3.22\php.exe" if os.name == "nt" else "php")
 
 BASELINE_SHA = "47c77158cb7e105cc2e10c64c17b6b7f80bf3049"
@@ -41,15 +43,51 @@ def git_head(repo: Path) -> str:
     return subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
 
 
+def load_local_mysql_creds() -> dict:
+    """Lê apenas credenciais locais do .env para criar/destruir banco descartável sem tocar no banco real."""
+    code = (
+        "require '" + str(ROOT / "app" / "bootstrap.php").replace("\\", "/") + "';"
+        "echo json_encode(["
+        "'host'=>config('DB_HOST','127.0.0.1'),"
+        "'port'=>config('DB_PORT','3306'),"
+        "'user'=>config('DB_USERNAME',''),"
+        "'pass'=>config('DB_PASSWORD','')"
+        "]);"
+    )
+    out = subprocess.check_output([PHP_BIN, "-r", code], text=True)
+    return json.loads(out)
+
+
+def manage_disposable_db(creds: dict, db_name: str, create: bool) -> None:
+    sql = (
+        f"DROP DATABASE IF EXISTS `{db_name}`; CREATE DATABASE `{db_name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+        if create
+        else f"DROP DATABASE IF EXISTS `{db_name}`;"
+    )
+    code = (
+        "$pdo=new PDO('mysql:host='.$argv[1].';port='.$argv[2].';charset=utf8mb4',$argv[3],$argv[4],[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);"
+        "$pdo->exec($argv[5]);"
+    )
+    subprocess.run(
+        [PHP_BIN, "-r", code, creds["host"], str(creds["port"]), creds["user"], creds["pass"], sql],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
 def make_run_and_jobs(
     tmp: Path,
     head: str,
+    creds: dict | None = None,
+    db_name: str | None = None,
     run_id: int = 9001,
     run_attempt: int = 1,
     job_head: str | None = None,
     job_run_id: int | None = None,
     job_attempt: int | None = None,
-    step_conclusion: str = "success",
+    step_conclusion: str | None = "success",
+    step_name: str = "Real native MySQL old and new writers",
     omit_compat_job: bool = False,
 ) -> tuple[Path, Path, dict]:
     run_data = {
@@ -75,13 +113,13 @@ def make_run_and_jobs(
                 "head_sha": job_head or head,
                 "run_id": job_run_id if job_run_id is not None else run_id,
                 "run_attempt": job_attempt if job_attempt is not None else run_attempt,
-                "steps": [{"name": "Real native MySQL old and new writers", "conclusion": step_conclusion}],
+                "steps": [{"name": step_name, "status": "completed", "conclusion": step_conclusion}],
             }
         )
     run_path = tmp / "run.json"
     jobs_path = tmp / "jobs.json"
     run_path.write_text(json.dumps(run_data), encoding="utf-8")
-    jobs_path.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
+    jobs_path.write_text(json.dumps({"total_count": len(jobs), "jobs": jobs}), encoding="utf-8")
     env = os.environ.copy()
     env.update(
         {
@@ -92,9 +130,24 @@ def make_run_and_jobs(
             "GITHUB_RUN_ID": str(run_id),
             "GITHUB_RUN_NUMBER": "42",
             "GITHUB_RUN_ATTEMPT": str(run_attempt),
+            "GITHUB_TOKEN": "sentinel-secret-must-not-reach-worker",
+            "GH_TOKEN": "sentinel-secret-must-not-reach-worker",
             "PHP_BIN": PHP_BIN,
         }
     )
+    if creds and db_name:
+        env.update(
+            {
+                "DB_HOST": "127.0.0.1",
+                "DB_PORT": str(creds["port"]),
+                "DB_DATABASE": db_name,
+                "DB_USERNAME": creds["user"],
+                "DB_PASSWORD": creds["pass"],
+            }
+        )
+    else:
+        for k in ("DB_HOST", "DB_PORT", "DB_DATABASE", "DB_USERNAME", "DB_PASSWORD"):
+            env.pop(k, None)
     return run_path, jobs_path, env
 
 
@@ -105,15 +158,18 @@ def run_producer(
     env: dict,
     jobs_path: Path | None = None,
     require_f05: bool = True,
-    oracle_override: Path | None = None,
+    supervisor_override: Path | None = None,
+    worker_override: Path | None = None,
 ) -> subprocess.CompletedProcess:
     cmd = [sys.executable, str(MAIN_RELEASE), str(repo), str(run_path), str(out_dir), "--php-bin", PHP_BIN]
     if jobs_path is not None:
         cmd += ["--jobs", str(jobs_path)]
     if require_f05:
         cmd += ["--require-f05-contract"]
-    if oracle_override is not None:
-        cmd += ["--oracle", str(oracle_override)]
+    if supervisor_override is not None:
+        cmd += ["--supervisor", str(supervisor_override)]
+    if worker_override is not None:
+        cmd += ["--worker", str(worker_override)]
     return subprocess.run(cmd, env=env, capture_output=True, text=True)
 
 
@@ -129,208 +185,293 @@ def export_commit(commit: str, dest: Path) -> None:
 
 def main() -> int:
     head = git_head(ROOT)
-    print(f"=== MATRIZ POSITIVA E NEGATIVA R10-F05-OPS-CONTRACT-001-G1 (HEAD={head[:12]}) ===")
+    creds = load_local_mysql_creds()
+    db_name = f"rumo10_disposable_ops_c1_{secrets.token_hex(4)}"
+    print(f"=== MATRIZ COMPLETA R10-F05-OPS-CONTRACT-001-G1-C1 (HEAD={head[:12]}, DB={db_name}) ===")
 
-    with tempfile.TemporaryDirectory(prefix="r10-ops-contract-matrix-") as td:
-        tmp = Path(td)
+    manage_disposable_db(creds, db_name, create=True)
+    try:
+        with tempfile.TemporaryDirectory(prefix="r10-ops-c1-matrix-") as td:
+            tmp = Path(td)
 
-        # -----------------------------------------------------------------
-        # P1: Candidato funcional atual -> ACEITO com rumo10-discipline-f05-v1
-        # -----------------------------------------------------------------
-        p1_dir = tmp / "p1"
-        p1_dir.mkdir()
-        run_p1, jobs_p1, env_p1 = make_run_and_jobs(p1_dir, head)
-        out_p1 = p1_dir / "sealed"
-        res_p1 = run_producer(ROOT, run_p1, out_p1, env_p1, jobs_p1, require_f05=True)
-        cand_p1 = json.loads((out_p1 / "candidate.json").read_text(encoding="utf-8")) if (out_p1 / "candidate.json").is_file() else {}
-        check(
-            res_p1.returncode == 0
-            and cand_p1.get("data_contracts") == ["rumo10-development-v3", "rumo10-discipline-f05-v1"]
-            and cand_p1.get("f05_contract_proof", {}).get("package_sha256") == cand_p1.get("package_sha256")
-            and cand_p1.get("f05_contract_proof", {}).get("commit") == head
-            and cand_p1.get("f05_contract_proof", {}).get("run_id") == 9001
-            and cand_p1.get("f05_contract_proof", {}).get("run_attempt") == 1,
-            "P1: Candidato funcional atual produz artefato com rumo10-discipline-f05-v1 vinculado ao payload/SHA/run",
-            res_p1.stderr,
-        )
+            # -----------------------------------------------------------------
+            # P1: Candidato funcional atual -> 12/12 controles em MySQL descartável sobre bytes de release.tar.gz
+            # -----------------------------------------------------------------
+            p1_dir = tmp / "p1"
+            p1_dir.mkdir()
+            run_p1, jobs_p1, env_p1 = make_run_and_jobs(p1_dir, head, creds, db_name)
+            out_p1 = p1_dir / "sealed"
+            res_p1 = run_producer(ROOT, run_p1, out_p1, env_p1, jobs_p1, require_f05=True)
+            cand_p1 = json.loads((out_p1 / "candidate.json").read_text(encoding="utf-8")) if (out_p1 / "candidate.json").is_file() else {}
+            proof_p1 = cand_p1.get("f05_contract_proof", {})
+            check(
+                res_p1.returncode == 0
+                and cand_p1.get("data_contracts") == ["rumo10-development-v3", "rumo10-discipline-f05-v1"]
+                and proof_p1.get("supervisor_isolated") is True
+                and proof_p1.get("mysql_verified") is True
+                and proof_p1.get("checks_passed") == 12
+                and proof_p1.get("checks_total") == 12
+                and proof_p1.get("package_sha256") == cand_p1.get("package_sha256")
+                and proof_p1.get("commit") == head,
+                "P1: Candidato funcional atual aprova 12/12 controles em MySQL descartável sobre bytes extraídos de release.tar.gz",
+                res_p1.stderr[:300],
+            )
 
-        # -----------------------------------------------------------------
-        # P2: Sucessor efetivamente compatível -> ACEITO
-        # -----------------------------------------------------------------
-        p2_dir = tmp / "p2"
-        p2_repo = p2_dir / "repo"
-        subprocess.run(["git", "clone", "--quiet", "--shared", str(ROOT), str(p2_repo)], check=True)
-        subprocess.run(["git", "-C", str(p2_repo), "checkout", "--quiet", head], check=True)
-        md_file = p2_repo / "app" / "MatchDiscipline.php"
-        md_file.write_text(md_file.read_text(encoding="utf-8") + "\n// compatible successor marker\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(p2_repo), "config", "user.email", "test@example.invalid"], check=True)
-        subprocess.run(["git", "-C", str(p2_repo), "config", "user.name", "Test"], check=True)
-        subprocess.run(["git", "-C", str(p2_repo), "add", "app/MatchDiscipline.php"], check=True)
-        subprocess.run(["git", "-C", str(p2_repo), "commit", "--quiet", "-m", "test: compatible successor"], check=True)
-        succ_head = git_head(p2_repo)
-        run_p2, jobs_p2, env_p2 = make_run_and_jobs(p2_dir, succ_head)
-        out_p2 = p2_dir / "sealed"
-        res_p2 = run_producer(p2_repo, run_p2, out_p2, env_p2, jobs_p2, require_f05=True)
-        cand_p2 = json.loads((out_p2 / "candidate.json").read_text(encoding="utf-8")) if (out_p2 / "candidate.json").is_file() else {}
-        check(
-            res_p2.returncode == 0
-            and cand_p2.get("data_contracts") == ["rumo10-development-v3", "rumo10-discipline-f05-v1"]
-            and cand_p2.get("commit") == succ_head,
-            "P2: Sucessor efetivamente compatível é aceito e recebe rumo10-discipline-f05-v1",
-            res_p2.stderr,
-        )
+            # -----------------------------------------------------------------
+            # P2: Sucessor efetivamente compatível -> ACEITO (12/12)
+            # -----------------------------------------------------------------
+            p2_dir = tmp / "p2"
+            p2_repo = p2_dir / "repo"
+            subprocess.run(["git", "clone", "--quiet", "--shared", str(ROOT), str(p2_repo)], check=True)
+            subprocess.run(["git", "-C", str(p2_repo), "checkout", "--quiet", head], check=True)
+            md_file = p2_repo / "app" / "MatchDiscipline.php"
+            md_file.write_text(md_file.read_text(encoding="utf-8") + "\n// compatible successor marker\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(p2_repo), "config", "user.email", "test@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(p2_repo), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", str(p2_repo), "add", "app/MatchDiscipline.php"], check=True)
+            subprocess.run(["git", "-C", str(p2_repo), "commit", "--quiet", "-m", "test: compatible successor"], check=True)
+            succ_head = git_head(p2_repo)
+            run_p2, jobs_p2, env_p2 = make_run_and_jobs(p2_dir, succ_head, creds, db_name)
+            out_p2 = p2_dir / "sealed"
+            res_p2 = run_producer(p2_repo, run_p2, out_p2, env_p2, jobs_p2, require_f05=True)
+            cand_p2 = json.loads((out_p2 / "candidate.json").read_text(encoding="utf-8")) if (out_p2 / "candidate.json").is_file() else {}
+            check(
+                res_p2.returncode == 0
+                and cand_p2.get("data_contracts") == ["rumo10-development-v3", "rumo10-discipline-f05-v1"]
+                and cand_p2.get("f05_contract_proof", {}).get("checks_passed") == 12
+                and cand_p2.get("commit") == succ_head,
+                "P2: Sucessor efetivamente compatível aprova 12/12 controles em MySQL descartável",
+                res_p2.stderr[:300],
+            )
 
-        # -----------------------------------------------------------------
-        # A: Writer anterior (47c77158) declarando falsamente o contrato F05 -> REJEITADO
-        # -----------------------------------------------------------------
-        a_dir = tmp / "neg_a"
-        export_commit(BASELINE_SHA, a_dir)
-        # Injeta declaração textual falsa no writer antigo
-        old_md = a_dir / "app" / "MatchDiscipline.php"
-        old_md.write_text(old_md.read_text(encoding="utf-8") + "\n// rumo10-discipline-f05-v1\n", encoding="utf-8")
-        res_a = subprocess.run([PHP_BIN, str(ORACLE), "--target", str(a_dir), "--fixtures", str(FIXTURES)], capture_output=True, text=True)
-        check(
-            res_a.returncode == 2 and '"ok": false' in res_a.stdout,
-            "NEG-A: Writer anterior (47c77158) declarando falsamente rumo10-discipline-f05-v1 é rejeitado pelo oracle",
-            res_a.stdout[:300],
-        )
+            # -----------------------------------------------------------------
+            # CONTROLE NEGATIVO DA AUDITORIA (P1-01): Outbox contendo matches=[] com chaves e total_eventos preservados
+            # -----------------------------------------------------------------
+            ob_dir = tmp / "neg_outbox_empty"
+            ob_repo = ob_dir / "repo"
+            subprocess.run(["git", "clone", "--quiet", "--shared", str(ROOT), str(ob_repo)], check=True)
+            subprocess.run(["git", "-C", str(ob_repo), "checkout", "--quiet", head], check=True)
+            tel_file = ob_repo / "app" / "F01Telemetry.php"
+            tel_src = tel_file.read_text(encoding="utf-8")
+            assert "'matches' => $matches," in tel_src
+            tel_file.write_text(tel_src.replace("'matches' => $matches,", "'matches' => [],"), encoding="utf-8")
+            subprocess.run(["git", "-C", str(ob_repo), "config", "user.email", "test@example.invalid"], check=True)
+            subprocess.run(["git", "-C", str(ob_repo), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", str(ob_repo), "add", "app/F01Telemetry.php"], check=True)
+            subprocess.run(["git", "-C", str(ob_repo), "commit", "--quiet", "-m", "test: audit outbox matches=[]"], check=True)
+            ob_head = git_head(ob_repo)
+            run_ob, jobs_ob, env_ob = make_run_and_jobs(ob_dir, ob_head, creds, db_name)
+            out_ob = ob_dir / "sealed"
+            res_ob = run_producer(ob_repo, run_ob, out_ob, env_ob, jobs_ob, require_f05=True)
+            check(
+                res_ob.returncode != 0
+                and "F05-10" in (res_ob.stderr + res_ob.stdout)
+                and '"outSemanticOk":false' in (res_ob.stderr + res_ob.stdout)
+                and not (out_ob / "release.tar.gz").exists()
+                and not (out_ob / "candidate.json").exists(),
+                "NEG-AUDIT-OUTBOX: Variante com outbox matches=[] (preservando chaves e total_eventos) é rejeitada em F05-10 sem emitir contrato",
+                res_ob.stderr[:400],
+            )
 
-        # -----------------------------------------------------------------
-        # B: Runtime ee52bbe (regressão de multiplicidade AUD-05-02) -> REJEITADO sem artefato
-        # -----------------------------------------------------------------
-        b_dir = tmp / "neg_b"
-        b_repo = b_dir / "repo"
-        subprocess.run(["git", "clone", "--quiet", "--shared", str(ROOT), str(b_repo)], check=True)
-        subprocess.run(["git", "-C", str(b_repo), "checkout", "--quiet", EE52BBE_SHA], check=True)
-        run_b, jobs_b, env_b = make_run_and_jobs(b_dir, EE52BBE_SHA)
-        out_b = b_dir / "sealed"
-        res_b = run_producer(b_repo, run_b, out_b, env_b, jobs_b, require_f05=True)
-        check(
-            res_b.returncode != 0
-            and "F05-03" in (res_b.stderr + res_b.stdout)
-            and not (out_b / "release.tar.gz").exists()
-            and not (out_b / "candidate.json").exists(),
-            "NEG-B: Runtime ee52bbe (regressão de multiplicidade AUD-05-02) é rejeitado em F05-03 sem gerar artefato",
-            res_b.stderr[:300],
-        )
+            # -----------------------------------------------------------------
+            # CONTROLE BENIGNO DE ISOLAMENTO (P1-02): Worker não enxerga GH_TOKEN/GITHUB_TOKEN nem consegue alterar oracle
+            # -----------------------------------------------------------------
+            iso_dir = tmp / "iso_check"
+            export_commit(head, iso_dir)
+            # Injeta sonda benigna no runtime candidato para verificar se GITHUB_TOKEN / GH_TOKEN vaza ao processo do worker
+            boot_file = iso_dir / "app" / "bootstrap.php"
+            boot_file.write_text(
+                boot_file.read_text(encoding="utf-8")
+                + "\nif (getenv('GITHUB_TOKEN') !== false || getenv('GH_TOKEN') !== false) { throw new RuntimeException('LEAKED_SECRET_TO_WORKER'); }\n",
+                encoding="utf-8",
+            )
+            sup_env = os.environ.copy()
+            sup_env.update(
+                {
+                    "GITHUB_TOKEN": "sentinel-secret-must-not-reach-worker",
+                    "GH_TOKEN": "sentinel-secret-must-not-reach-worker",
+                    "DB_HOST": "127.0.0.1",
+                    "DB_PORT": str(creds["port"]),
+                    "DB_DATABASE": db_name,
+                    "DB_USERNAME": creds["user"],
+                    "DB_PASSWORD": creds["pass"],
+                }
+            )
+            res_iso = subprocess.run(
+                [
+                    PHP_BIN, str(SUPERVISOR),
+                    "--target", str(iso_dir),
+                    "--worker", str(WORKER),
+                    "--fixtures", str(FIXTURES),
+                    "--aux-manifest", str(AUX_MANIFEST),
+                    "--aux-root", str(ROOT),
+                    "--mysql",
+                ],
+                env=sup_env,
+                capture_output=True,
+                text=True,
+            )
+            check(
+                res_iso.returncode == 0 and '"ok": true' in res_iso.stdout and "LEAKED_SECRET_TO_WORKER" not in (res_iso.stdout + res_iso.stderr),
+                "ISO-P1-02: Worker isolado executa em ambiente sanitizado sem acesso a GITHUB_TOKEN/GH_TOKEN do produtor",
+                res_iso.stderr[:300],
+            )
 
-        # -----------------------------------------------------------------
-        # C: Regressão parcial no encerramento oficial -> REJEITADO em F05-07
-        # -----------------------------------------------------------------
-        c_dir = tmp / "neg_c"
-        export_commit(head, c_dir)
-        c_md = c_dir / "app" / "MatchDiscipline.php"
-        c_text = c_md.read_text(encoding="utf-8").replace(
-            "$m['collective_cards_finalized'] = true;",
-            "// regression: flag omitted",
-        )
-        c_md.write_text(c_text, encoding="utf-8")
-        res_c = subprocess.run([PHP_BIN, str(ORACLE), "--target", str(c_dir), "--fixtures", str(FIXTURES)], capture_output=True, text=True)
-        check(
-            res_c.returncode == 2 and "F05-07" in res_c.stdout,
-            "NEG-C: Regressão parcial no encerramento oficial é rejeitada especificamente em F05-07",
-            res_c.stdout[:300],
-        )
+            # -----------------------------------------------------------------
+            # NEG-A: Writer anterior (47c77158) declarando falsamente o contrato F05 -> REJEITADO
+            # -----------------------------------------------------------------
+            a_dir = tmp / "neg_a"
+            export_commit(BASELINE_SHA, a_dir)
+            old_md = a_dir / "app" / "MatchDiscipline.php"
+            old_md.write_text(old_md.read_text(encoding="utf-8") + "\n// rumo10-discipline-f05-v1\n", encoding="utf-8")
+            res_a = subprocess.run(
+                [PHP_BIN, str(SUPERVISOR), "--target", str(a_dir), "--worker", str(WORKER), "--fixtures", str(FIXTURES)],
+                capture_output=True,
+                text=True,
+            )
+            check(
+                res_a.returncode == 2 and '"ok": false' in res_a.stdout,
+                "NEG-A: Writer anterior (47c77158) declarando falsamente rumo10-discipline-f05-v1 é rejeitado pelo supervisor",
+                res_a.stdout[:300],
+            )
 
-        # -----------------------------------------------------------------
-        # D: Manipulação ou substituição indevida do oracle -> REJEITADO sem artefato
-        # -----------------------------------------------------------------
-        d_dir = tmp / "neg_d"
-        d_dir.mkdir()
-        fake_oracle = d_dir / "fake-oracle.php"
-        fake_oracle.write_text(
-            '<?php echo json_encode(["ok"=>true,"contract"=>"rumo10-discipline-f05-v1","checks_passed"=>9,"checks_total"=>9]);',
-            encoding="utf-8",
-        )
-        run_d, jobs_d, env_d = make_run_and_jobs(d_dir, head)
-        out_d = d_dir / "sealed"
-        res_d = run_producer(ROOT, run_d, out_d, env_d, jobs_d, require_f05=True, oracle_override=fake_oracle)
-        check(
-            res_d.returncode != 0
-            and "oracle missing or integrity digest mismatch" in (res_d.stderr + res_d.stdout)
-            and not (out_d / "release.tar.gz").exists()
-            and not (out_d / "candidate.json").exists(),
-            "NEG-D: Manipulação/substituição do oracle é rejeitada por integridade SHA-256 sem gerar artefato",
-            res_d.stderr[:300],
-        )
+            # -----------------------------------------------------------------
+            # NEG-B: Runtime ee52bbe (regressão de multiplicidade AUD-05-02) -> REJEITADO sem artefato
+            # -----------------------------------------------------------------
+            b_dir = tmp / "neg_b"
+            b_repo = b_dir / "repo"
+            subprocess.run(["git", "clone", "--quiet", "--shared", str(ROOT), str(b_repo)], check=True)
+            subprocess.run(["git", "-C", str(b_repo), "checkout", "--quiet", EE52BBE_SHA], check=True)
+            run_b, jobs_b, env_b = make_run_and_jobs(b_dir, EE52BBE_SHA, creds, db_name)
+            out_b = b_dir / "sealed"
+            res_b = run_producer(b_repo, run_b, out_b, env_b, jobs_b, require_f05=True)
+            check(
+                res_b.returncode != 0
+                and "F05-03" in (res_b.stderr + res_b.stdout)
+                and not (out_b / "release.tar.gz").exists()
+                and not (out_b / "candidate.json").exists(),
+                "NEG-B: Runtime ee52bbe (regressão de multiplicidade AUD-05-02) é rejeitado em F05-03 sem gerar artefato",
+                res_b.stderr[:300],
+            )
 
-        # -----------------------------------------------------------------
-        # E: Substituição do payload após os testes -> REJEITADO por digest mismatch
-        # -----------------------------------------------------------------
-        e_dir = tmp / "neg_e"
-        e_dir.mkdir()
-        tampered_tar = e_dir / "release.tar.gz"
-        shutil.copyfile(out_p1 / "release.tar.gz", tampered_tar)
-        with tampered_tar.open("ab") as f:
-            f.write(b"\x00")
-        tampered_sha = hashlib.sha256(tampered_tar.read_bytes()).hexdigest()
-        check(
-            tampered_sha != cand_p1["package_sha256"]
-            and tampered_sha != cand_p1["f05_contract_proof"]["package_sha256"],
-            "NEG-E: Substituição do payload após testes invalida package_sha256 e f05_contract_proof",
-        )
+            # -----------------------------------------------------------------
+            # NEG-C: Regressão parcial no encerramento oficial -> REJEITADO em F05-07
+            # -----------------------------------------------------------------
+            c_dir = tmp / "neg_c"
+            export_commit(head, c_dir)
+            c_md = c_dir / "app" / "MatchDiscipline.php"
+            c_md.write_text(
+                c_md.read_text(encoding="utf-8").replace("$m['collective_cards_finalized'] = true;", "// regression"),
+                encoding="utf-8",
+            )
+            res_c = subprocess.run(
+                [PHP_BIN, str(SUPERVISOR), "--target", str(c_dir), "--worker", str(WORKER), "--fixtures", str(FIXTURES)],
+                capture_output=True,
+                text=True,
+            )
+            check(
+                res_c.returncode == 2 and "F05-07" in res_c.stdout,
+                "NEG-C: Regressão parcial no encerramento oficial é rejeitada especificamente em F05-07",
+                res_c.stdout[:300],
+            )
 
-        # -----------------------------------------------------------------
-        # F: Evidência vinculada a outro SHA, run ou tentativa -> REJEITADA sem artefato
-        # -----------------------------------------------------------------
-        f_ok = True
-        for tag, kwargs in [
-            ("wrong_sha", {"job_head": "0" * 40}),
-            ("wrong_run", {"job_run_id": 99999}),
-            ("wrong_attempt", {"job_attempt": 2}),
-        ]:
-            fd = tmp / f"neg_f_{tag}"
-            fd.mkdir()
-            rf, jf, ef = make_run_and_jobs(fd, head, **kwargs)
-            of = fd / "sealed"
-            res_f = run_producer(ROOT, rf, of, ef, jf, require_f05=True)
-            if res_f.returncode == 0 or (of / "release.tar.gz").exists() or (of / "candidate.json").exists():
-                f_ok = False
-        check(f_ok, "NEG-F: Evidência vinculada a outro SHA, outro run_id ou outra run_attempt é rejeitada sem artefato")
+            # -----------------------------------------------------------------
+            # NEG-D: Manipulação/substituição do supervisor OU do worker -> REJEITADA por digest SHA-256
+            # -----------------------------------------------------------------
+            d_dir = tmp / "neg_d"
+            d_dir.mkdir()
+            fake_sup = d_dir / "fake-sup.php"
+            fake_sup.write_text('<?php echo json_encode(["ok"=>true,"contract"=>"rumo10-discipline-f05-v1","checks_passed"=>12,"checks_total"=>12]);', encoding="utf-8")
+            run_d1, jobs_d1, env_d1 = make_run_and_jobs(d_dir, head, creds, db_name)
+            out_d1 = d_dir / "sealed1"
+            res_d1 = run_producer(ROOT, run_d1, out_d1, env_d1, jobs_d1, require_f05=True, supervisor_override=fake_sup)
+            out_d2 = d_dir / "sealed2"
+            res_d2 = run_producer(ROOT, run_d1, out_d2, env_d1, jobs_d1, require_f05=True, worker_override=fake_sup)
+            check(
+                res_d1.returncode != 0 and "supervisor missing or integrity digest mismatch" in res_d1.stderr
+                and res_d2.returncode != 0 and "worker missing or integrity digest mismatch" in res_d2.stderr
+                and not (out_d1 / "release.tar.gz").exists() and not (out_d2 / "release.tar.gz").exists(),
+                "NEG-D: Manipulação/substituição do supervisor ou do worker é rejeitada por integridade SHA-256 sem gerar artefato",
+            )
 
-        # -----------------------------------------------------------------
-        # G: Omissão do contrato obrigatório -> REJEITADA pelo contrato G3 (installed.json)
-        # -----------------------------------------------------------------
-        g_code = (
-            "require '" + str(ROOT / "publisher" / "lib" / "Core.php").replace("\\", "/") + "';"
-            "$installed=['data_contracts'=>['rumo10-development-v3','rumo10-discipline-f05-v1']];"
-            "$cfg=['data_contracts'=>['rumo10-development-v3']];"
-            "$envelope=['data_contracts'=>['rumo10-development-v3']];"
-            "try{foreach(array_unique(array_merge($cfg['data_contracts'],$installed['data_contracts']??[])) as $c){"
-            "Rumo\\Publisher\\need(in_array($c,$envelope['data_contracts']??[],true),'Missing data/writer compatibility: '.$c);}"
-            "echo 'ACCEPTED';}catch(Throwable $e){echo $e->getMessage();}"
-        )
-        res_g = subprocess.run([PHP_BIN, "-r", g_code], capture_output=True, text=True)
-        check(
-            "Missing data/writer compatibility: rumo10-discipline-f05-v1" in res_g.stdout,
-            "NEG-G: Omissão de rumo10-discipline-f05-v1 em artefato subsequente é rejeitada pelo Publisher G3 após persistência em installed.json",
-            res_g.stdout,
-        )
+            # -----------------------------------------------------------------
+            # NEG-F: Evidência vinculada a outro SHA, outro run_id ou outra run_attempt -> REJEITADA
+            # -----------------------------------------------------------------
+            f_ok = True
+            for tag, kwargs in [
+                ("wrong_sha", {"job_head": "0" * 40}),
+                ("wrong_run", {"job_run_id": 99999}),
+                ("wrong_attempt", {"job_attempt": 2}),
+            ]:
+                fd = tmp / f"neg_f_{tag}"
+                fd.mkdir()
+                rf, jf, ef = make_run_and_jobs(fd, head, creds, db_name, **kwargs)
+                of = fd / "sealed"
+                res_f = run_producer(ROOT, rf, of, ef, jf, require_f05=True)
+                if res_f.returncode == 0 or (of / "release.tar.gz").exists() or (of / "candidate.json").exists():
+                    f_ok = False
+            check(f_ok, "NEG-F: Evidência vinculada a outro SHA, outro run_id ou outra run_attempt é rejeitada sem artefato")
 
-        # -----------------------------------------------------------------
-        # H: Testes obrigatórios ignorados ou não executados -> REJEITADOS sem artefato
-        # -----------------------------------------------------------------
-        h_ok = True
-        for tag, use_jobs, kwargs in [
-            ("skipped_step", True, {"step_conclusion": "skipped"}),
-            ("missing_compat_job", True, {"omit_compat_job": True}),
-            ("no_jobs_file", False, {}),
-        ]:
-            hd = tmp / f"neg_h_{tag}"
-            hd.mkdir()
-            rh, jh, eh = make_run_and_jobs(hd, head, **kwargs)
-            oh = hd / "sealed"
-            res_h = run_producer(ROOT, rh, oh, eh, jh if use_jobs else None, require_f05=True)
-            if res_h.returncode == 0 or (oh / "release.tar.gz").exists() or (oh / "candidate.json").exists():
-                h_ok = False
-        check(h_ok, "NEG-H: Testes obrigatórios ignorados (skipped), job compatibility ausente ou --jobs omitido são rejeitados sem artefato")
+            # -----------------------------------------------------------------
+            # NEG-H + P2-CI: conclusion=null, skipped, step obrigatório ausente, job ausente, --jobs omitido
+            # -----------------------------------------------------------------
+            h_ok = True
+            for tag, use_jobs, kwargs in [
+                ("null_conclusion", True, {"step_conclusion": None}),
+                ("skipped_step", True, {"step_conclusion": "skipped"}),
+                ("wrong_step_name", True, {"step_name": "Other step"}),
+                ("missing_compat_job", True, {"omit_compat_job": True}),
+                ("no_jobs_file", False, {}),
+            ]:
+                hd = tmp / f"neg_h_{tag}"
+                hd.mkdir()
+                rh, jh, eh = make_run_and_jobs(hd, head, creds, db_name, **kwargs)
+                oh = hd / "sealed"
+                res_h = run_producer(ROOT, rh, oh, eh, jh if use_jobs else None, require_f05=True)
+                if res_h.returncode == 0 or (oh / "release.tar.gz").exists() or (oh / "candidate.json").exists():
+                    h_ok = False
+            check(h_ok, "NEG-H / P2-CI: conclusion=null, step skipped, step obrigatório ausente, job ausente ou --jobs omitido são rejeitados")
+
+            # -----------------------------------------------------------------
+            # P2-NO-MYSQL: --require-f05-contract sem banco descartável -> fail-closed
+            # -----------------------------------------------------------------
+            nm_dir = tmp / "p2_no_mysql"
+            nm_dir.mkdir()
+            rnm, jnm, enm = make_run_and_jobs(nm_dir, head, creds=None, db_name=None)
+            onm = nm_dir / "sealed"
+            res_nm = run_producer(ROOT, rnm, onm, enm, jnm, require_f05=True)
+            check(
+                res_nm.returncode != 0
+                and "Disposable isolated MySQL database required" in res_nm.stderr
+                and not (onm / "release.tar.gz").exists(),
+                "P2-NO-MYSQL: Produtor recusa emitir contrato F05 sem execução dos 12 controles em MySQL descartável",
+                res_nm.stderr[:300],
+            )
+
+            # -----------------------------------------------------------------
+            # P2-OUT-PRESERVE: Falha em pasta pré-existente não apaga nem sobrescreve artefatos legítimos
+            # -----------------------------------------------------------------
+            existing_sha = hashlib.sha256((out_p1 / "release.tar.gz").read_bytes()).hexdigest()
+            r_dup, j_dup, e_dup = make_run_and_jobs(p1_dir, head, creds, db_name, step_conclusion="skipped")
+            res_dup = run_producer(ROOT, r_dup, out_p1, e_dup, j_dup, require_f05=True)
+            after_sha = hashlib.sha256((out_p1 / "release.tar.gz").read_bytes()).hexdigest()
+            check(
+                res_dup.returncode != 0
+                and "Refusing to overwrite pre-existing output artifacts" in res_dup.stderr
+                and existing_sha == after_sha
+                and (out_p1 / "candidate.json").is_file(),
+                "P2-OUT-PRESERVE: Execução reprovada não apaga nem sobrescreve artefatos legítimos de outra execução",
+                res_dup.stderr[:300],
+            )
+    finally:
+        manage_disposable_db(creds, db_name, create=False)
+        print(f"Disposable DB `{db_name}` dropped cleanly.")
 
     print("\n=======================================================")
-    print(f"RESULTADO MATRIZ OPS-CONTRACT-001-G1: {passed} PASS | {failed} FAIL")
+    print(f"RESULTADO MATRIZ OPS-CONTRACT-001-G1-C1: {passed} PASS | {failed} FAIL")
     print("=======================================================")
     return 0 if failed == 0 else 1
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

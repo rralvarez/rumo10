@@ -100,6 +100,16 @@ jobs:
       contents: read
       pull-requests: read
     runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: synthetic-ci-only
+          MYSQL_DATABASE: rumo_compatible_synthetic
+        ports: ['3306:3306']
+        options: >-
+          --health-cmd="mysqladmin ping -psynthetic-ci-only"
+          --health-interval=10s --health-timeout=5s --health-retries=10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -109,7 +119,7 @@ jobs:
           path: source
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 78d953e79d9a62c4ac6db3e8a7a50fad476afe3d
+          ref: f88b00eeae9211ccb5b17a9198a3a52b3038488e
           persist-credentials: false
           path: trusted
       - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
@@ -125,13 +135,20 @@ jobs:
             jq -e --arg sha "$GITHUB_SHA" '[.[] | select(.base.repo.full_name == "rralvarez/rumo10" and .base.ref == "main" and .state == "closed" and .merged_at != null and .merge_commit_sha == $sha)] | length == 1'
           gh api repos/rralvarez/rumo10/actions/runs/"$GITHUB_RUN_ID" > /tmp/run.json
           gh api "repos/rralvarez/rumo10/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" > /tmp/jobs.json
-      - run: python trusted/publisher/bin/main-release.py source /tmp/run.json /tmp/sealed --jobs /tmp/jobs.json --require-f05-contract
+      - name: Seal and verify F05 contract on packaged bytes
+        env:
+          DB_HOST: 127.0.0.1
+          DB_PORT: '3306'
+          DB_DATABASE: rumo_compatible_synthetic
+          DB_USERNAME: root
+          DB_PASSWORD: synthetic-ci-only
+        run: python trusted/publisher/bin/main-release.py source /tmp/run.json "/tmp/sealed-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --jobs /tmp/jobs.json --require-f05-contract
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: release-rumo10-${{ github.sha }}
           path: |
-            /tmp/sealed/candidate.json
-            /tmp/sealed/release.tar.gz
+            /tmp/sealed-${{ github.run_id }}-${{ github.run_attempt }}/candidate.json
+            /tmp/sealed-${{ github.run_id }}-${{ github.run_attempt }}/release.tar.gz
           if-no-files-found: error
           overwrite: false
           retention-days: 90
