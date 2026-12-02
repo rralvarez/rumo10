@@ -12,14 +12,14 @@
 | Componente | Referência / Hash Atual (`main`) | Referência / Hash Candidato (`feat/r10-f05-ops-contract-001`) |
 |---|---|---|
 | **Workflow oficial** | `.github/workflows/production-consolidated.yml` | `.github/workflows/production-consolidated.yml` |
-| **SHA-256 canônico (LF) do workflow** | `f810a72bba7927d21f157306b81b3f746879e19b0c1e68af1b98766dc3707a52` | `91ed200915d85b994ce809e1650f614e11f2b96ea011641c43995deff77d0985` |
-| **Referência `trusted` do produtor** | `bb654298f52df1e18cc2cef908b545981fad1e9b` | `f88b00eeae9211ccb5b17a9198a3a52b3038488e` |
-| **Produtor (`publisher/bin/main-release.py`)** | *(baseline main)* | `f5f2afdabd340ec642b4cd3ce966d7782273b12320c5c4e5702d5a6c7db8faaf` |
+| **SHA-256 canônico (LF) do workflow** | `f810a72bba7927d21f157306b81b3f746879e19b0c1e68af1b98766dc3707a52` | `0dfe68ad73b800cccbab364e9909502e59fcda82d1b3008b419bb85b708bf9cf` |
+| **Referência `trusted` do produtor** | `bb654298f52df1e18cc2cef908b545981fad1e9b` | `f9d18403eddf2edecd05dd8f95c7fc3404606b01` |
+| **Produtor (`publisher/bin/main-release.py`)** | *(baseline main)* | `49ef9eeca5cfa18c04dcd7d02e68ef7b66a418e0d0c7c620c0c9273254a03bf0` |
 | **Fachada oracle (`f05-writer-oracle.php`)** | *(inexistente)* | `a2daf34153259626a26c4888d54952b50a0bb0bff026e1c8c63763712079a083` |
-| **Supervisor confiável (`f05-oracle-supervisor.php`)** | *(inexistente)* | `c49add9bfe7010fa0fb8803d90092b99b9c93c3934a60e5ce57190b9d8683b1c` |
-| **Worker isolado (`f05-oracle-worker.php`)** | *(inexistente)* | `c720286ca7d4a98f5fa311078e7415bb05c0fd35a8cf47ca0dcc733fcf138350` |
+| **Supervisor confiável (`f05-oracle-supervisor.php`)** | *(inexistente)* | `99f0a594194c443fff3d6bb7deebbe1eb6e853331dd247c32049e9300274b563` |
+| **Worker isolado (`f05-oracle-worker.php`)** | *(inexistente)* | `7950ce24647ca0e05b8191f7d2c33629d52f61c6efddc80ef095ea8f4ae78e40` |
 | **Fixtures sintéticas (`f05-saves.json`)** | *(inexistente)* | `5ffa60edb82ed65fd527a9dd4d686f5a18605603fa7f8a254c0239d8849e11d7` |
-| **Manifesto auxiliar (`f05-aux-manifest.json`)** | *(inexistente)* | `d8f74fb52070edf6e214134456b897943bb4f8f81d14bcdcaa331716a7352f5f` |
+| **Manifesto auxiliar (`f05-aux-manifest.json`)** | *(inexistente)* | `da5fb5222a73fb4854492408b0aaac20b15e6db67858fcd2cd7f6af0fc478b55` |
 
 ### Pins privados a reconciliar futuramente (NÃO alterados nesta missão)
 1. **Perfil privado do Publisher (`rumo10.json`):**
