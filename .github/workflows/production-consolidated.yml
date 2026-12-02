@@ -109,7 +109,7 @@ jobs:
           path: source
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: b550d7fa40787d7712adc3cbd2698d98eba407de
+          ref: 78d953e79d9a62c4ac6db3e8a7a50fad476afe3d
           persist-credentials: false
           path: trusted
       - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
