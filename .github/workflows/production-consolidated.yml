@@ -121,7 +121,7 @@ jobs:
           path: source
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 4e647b208717a7263b01fabed447a9ce4d83f91d
+          ref: 75966e9305e452ad7df1b357e0240539f396d475
           persist-credentials: false
           path: trusted
       - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
@@ -137,7 +137,12 @@ jobs:
           ! sudo -n -u nobody test -r /tmp/r10-mysql-admin/mysqld.sock
           php -r '
             $pdo = new PDO("mysql:unix_socket=/tmp/r10-mysql-admin/mysqld.sock;charset=utf8mb4", "root", "synthetic-ci-only", [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
-            $pdo->exec("DROP USER IF EXISTS '\''root'\''@'\''%'\'', '\''root'\''@'\''127.0.0.1'\''");
+            $rows = $pdo->query("SELECT User, Host FROM mysql.user WHERE Host <> '\''localhost'\'' AND User NOT IN ('\''mysql.infoschema'\'','\''mysql.session'\'','\''mysql.sys'\'')")->fetchAll(PDO::FETCH_ASSOC);
+            foreach ($rows as $r) {
+              $u = str_replace("'\''", "'\'''\''", $r["User"]);
+              $h = str_replace("'\''", "'\'''\''", $r["Host"]);
+              $pdo->exec("DROP USER IF EXISTS '\''{$u}'\''@'\''{$h}'\''");
+            }
             $pdo->exec("FLUSH PRIVILEGES");
           '
       - name: Obtain exact completed run metadata

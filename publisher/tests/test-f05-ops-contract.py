@@ -1,4 +1,4 @@
-"""Matriz positiva, negativa (A..H), outbox matches=[], snapshot 53 colunas/4 fronteiras, isolamento e P2 para R10-F05-OPS-CONTRACT-001-G1-C3.
+"""Matriz positiva, negativa (A..H), outbox matches=[], estado inicial F01 (P1-01), allowlist/inventário MySQL (P1-02), snapshot 53 colunas/4 fronteiras e P2 para R10-F05-OPS-CONTRACT-001-G1-C4.
 
 Executa localmente com MySQL descartável isolado (sem apresentar como CI oficial).
 """
@@ -187,7 +187,7 @@ def main() -> int:
     head = git_head(ROOT)
     creds = load_local_mysql_creds()
     db_name = f"rumo10_disposable_ops_c1_{secrets.token_hex(4)}"
-    print(f"=== MATRIZ COMPLETA R10-F05-OPS-CONTRACT-001-G1-C3 (HEAD={head[:12]}, DB={db_name}) ===")
+    print(f"=== MATRIZ COMPLETA R10-F05-OPS-CONTRACT-001-G1-C4 (HEAD={head[:12]}, DB={db_name}) ===")
 
     manage_disposable_db(creds, db_name, create=True)
     try:
@@ -205,19 +205,25 @@ def main() -> int:
             cand_p1 = json.loads((out_p1 / "candidate.json").read_text(encoding="utf-8")) if (out_p1 / "candidate.json").is_file() else {}
             proof_p1 = cand_p1.get("f05_contract_proof", {})
             bounds_p1 = proof_p1.get("snapshot_boundaries", {})
+            init_p1 = proof_p1.get("initial_state_validation", {})
+            miso_p1 = proof_p1.get("mysql_isolation", {})
             check(
                 res_p1.returncode == 0
                 and cand_p1.get("data_contracts") == ["rumo10-development-v3", "rumo10-discipline-f05-v1"]
                 and proof_p1.get("supervisor_isolated") is True
                 and proof_p1.get("mysql_verified") is True
-                and proof_p1.get("checks_passed") == 12
-                and proof_p1.get("checks_total") == 12
+                and proof_p1.get("checks_passed") == 13
+                and proof_p1.get("checks_total") == 13
+                and init_p1.get("ok") is True
+                and init_p1.get("outbox_rows_validated", 0) >= 1
+                and miso_p1.get("worker_grants_allowlist_ok") is True
+                and miso_p1.get("worker_db_catalog_allowlist_ok") is True
                 and bounds_p1.get("total_columns_audited") == 53
                 and bool(bounds_p1.get("boundary_1_original_sha256"))
                 and bounds_p1.get("boundary_1_original_sha256") == bounds_p1.get("boundary_2_replay_sha256") == bounds_p1.get("boundary_3_stale_sha256") == bounds_p1.get("boundary_4_reload_sha256")
                 and proof_p1.get("package_sha256") == cand_p1.get("package_sha256")
                 and proof_p1.get("commit") == head,
-                "P1: Candidato funcional atual aprova 12/12 controles (53 colunas / 4 fronteiras) em MySQL descartável sobre bytes de release.tar.gz",
+                "P1: Candidato funcional atual aprova 13/13 controles (estado inicial F01, allowlist MySQL, 53 colunas / 4 fronteiras) sobre bytes de release.tar.gz",
                 res_p1.stderr[:300],
             )
 
@@ -242,9 +248,9 @@ def main() -> int:
             check(
                 res_p2.returncode == 0
                 and cand_p2.get("data_contracts") == ["rumo10-development-v3", "rumo10-discipline-f05-v1"]
-                and cand_p2.get("f05_contract_proof", {}).get("checks_passed") == 12
+                and cand_p2.get("f05_contract_proof", {}).get("checks_passed") == 13
                 and cand_p2.get("commit") == succ_head,
-                "P2: Sucessor efetivamente compatível aprova 12/12 controles em MySQL descartável",
+                "P2: Sucessor efetivamente compatível aprova 13/13 controles em MySQL descartável",
                 res_p2.stderr[:300],
             )
 
@@ -287,9 +293,9 @@ def main() -> int:
             w_probe_pass = secrets.token_hex(12)
             grant_code = (
                 "$pdo=new PDO('mysql:host='.$argv[1].';port='.$argv[2].';charset=utf8mb4',$argv[3],$argv[4],[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);"
-                "$pdo->exec(\"DROP USER IF EXISTS '{$argv[6]}'@'127.0.0.1'\");"
-                "$pdo->exec(\"CREATE USER '{$argv[6]}'@'127.0.0.1' IDENTIFIED BY '{$argv[7]}'\");"
-                "$pdo->exec(\"GRANT SELECT, INSERT, UPDATE, DELETE ON `{$argv[5]}`.* TO '{$argv[6]}'@'127.0.0.1'\");"
+                "$pdo->exec(\"DROP USER IF EXISTS '{$argv[6]}'@'%'\");"
+                "$pdo->exec(\"CREATE USER '{$argv[6]}'@'%' IDENTIFIED BY '{$argv[7]}'\");"
+                "$pdo->exec(\"GRANT SELECT, INSERT, UPDATE, DELETE ON `{$argv[5]}`.* TO '{$argv[6]}'@'%'\");"
                 "$pdo->exec('FLUSH PRIVILEGES');"
             )
             subprocess.run([PHP_BIN, "-r", grant_code, creds["host"], str(creds["port"]), creds["user"], creds["pass"], db_name, w_probe_user, w_probe_pass], check=True)
@@ -302,18 +308,169 @@ def main() -> int:
                 check(
                     res_probe.returncode == 0
                     and pinfo.get("has_tokens") is False
+                    and pinfo.get("dml_connection_ok") is True
                     and pinfo.get("mysql_ddl_denied") is True
                     and pinfo.get("mysql_sys_denied") is True
-                    and pinfo.get("mysql_global_privs_absent") is True,
-                    "ISO-A2: Credencial MySQL efêmera do worker bloqueia DDL, mysql.user e não possui privilégios globais em MySQL 8.0.44",
+                    and pinfo.get("worker_grants_allowlist_ok") is True,
+                    "ISO-A2: Credencial MySQL efêmera (%) do worker bloqueia DDL, mysql.user e passa na allowlist estrita em MySQL 8.0.44",
                     res_probe.stdout[:300],
                 )
             finally:
                 drop_code = (
                     "$pdo=new PDO('mysql:host='.$argv[1].';port='.$argv[2].';charset=utf8mb4',$argv[3],$argv[4],[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);"
-                    "$pdo->exec(\"DROP USER IF EXISTS '{$argv[5]}'@'127.0.0.1'\");"
+                    "$pdo->exec(\"DROP USER IF EXISTS '{$argv[5]}'@'%'\");"
                 )
                 subprocess.run([PHP_BIN, "-r", drop_code, creds["host"], str(creds["port"]), creds["user"], creds["pass"], w_probe_user], check=False)
+
+            # -----------------------------------------------------------------
+            # C4-P102-1: Allowlist rejeita PROCESS, SHOW DATABASES e CONNECTION_ADMIN (REAUD-002 P1-02)
+            # -----------------------------------------------------------------
+            w_exc_user = f"f05_x_{secrets.token_hex(4)}"
+            w_exc_pass = secrets.token_hex(12)
+            subprocess.run([PHP_BIN, "-r", grant_code, creds["host"], str(creds["port"]), creds["user"], creds["pass"], db_name, w_exc_user, w_exc_pass], check=True)
+            try:
+                excess_sql = (
+                    "$pdo=new PDO('mysql:host='.$argv[1].';port='.$argv[2].';charset=utf8mb4',$argv[3],$argv[4],[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);"
+                    "$pdo->exec(\"GRANT PROCESS, SHOW DATABASES, CONNECTION_ADMIN ON *.* TO '{$argv[5]}'@'%'\");"
+                    "$pdo->exec('FLUSH PRIVILEGES');"
+                )
+                subprocess.run([PHP_BIN, "-r", excess_sql, creds["host"], str(creds["port"]), creds["user"], creds["pass"], w_exc_user], check=True)
+                exc_dir = tmp / "c4_p102_excess"
+                export_commit(head, exc_dir)
+                exc_env = os.environ.copy()
+                exc_env.update({"DB_HOST": "127.0.0.1", "DB_PORT": str(creds["port"]), "DB_DATABASE": db_name, "DB_USERNAME": creds["user"], "DB_PASSWORD": creds["pass"]})
+                res_exc = subprocess.run(
+                    [PHP_BIN, str(SUPERVISOR), "--target", str(exc_dir), "--worker", str(WORKER), "--fixtures", str(FIXTURES), "--aux-manifest", str(AUX_MANIFEST), "--aux-root", str(ROOT), "--mysql", "--worker-db-user", w_exc_user, "--worker-db-pass", w_exc_pass],
+                    env=exc_env,
+                    capture_output=True,
+                    text=True,
+                )
+                exc_rep = json.loads(res_exc.stdout) if res_exc.stdout.strip().startswith("{") else {}
+                exc_miso = exc_rep.get("mysql_isolation", {})
+                check(
+                    res_exc.returncode == 2
+                    and "F05-13" in res_exc.stdout
+                    and exc_miso.get("worker_grants_allowlist_ok") is False
+                    and exc_miso.get("worker_global_privs_absent") is False
+                    and exc_miso.get("worker_dynamic_privs_absent") is False,
+                    "C4-P102-1-PRIV-ALLOWLIST-EXCESS: Concessões PROCESS, SHOW DATABASES e CONNECTION_ADMIN são detectadas e rejeitadas em F05-13",
+                    res_exc.stdout[-400:],
+                )
+            finally:
+                subprocess.run([PHP_BIN, "-r", drop_code, creds["host"], str(creds["port"]), creds["user"], creds["pass"], w_exc_user], check=False)
+
+            # -----------------------------------------------------------------
+            # C4-P102-2: Allowlist rejeita WITH GRANT OPTION no schema descartável
+            # -----------------------------------------------------------------
+            w_go_user = f"f05_g_{secrets.token_hex(4)}"
+            w_go_pass = secrets.token_hex(12)
+            subprocess.run([PHP_BIN, "-r", grant_code, creds["host"], str(creds["port"]), creds["user"], creds["pass"], db_name, w_go_user, w_go_pass], check=True)
+            try:
+                go_sql = (
+                    "$pdo=new PDO('mysql:host='.$argv[1].';port='.$argv[2].';charset=utf8mb4',$argv[3],$argv[4],[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);"
+                    "$pdo->exec(\"GRANT SELECT ON `{$argv[5]}`.* TO '{$argv[6]}'@'%' WITH GRANT OPTION\");"
+                    "$pdo->exec('FLUSH PRIVILEGES');"
+                )
+                subprocess.run([PHP_BIN, "-r", go_sql, creds["host"], str(creds["port"]), creds["user"], creds["pass"], db_name, w_go_user], check=True)
+                go_dir = tmp / "c4_p102_grant_opt"
+                export_commit(head, go_dir)
+                go_env = os.environ.copy()
+                go_env.update({"DB_HOST": "127.0.0.1", "DB_PORT": str(creds["port"]), "DB_DATABASE": db_name, "DB_USERNAME": creds["user"], "DB_PASSWORD": creds["pass"]})
+                res_go = subprocess.run(
+                    [PHP_BIN, str(SUPERVISOR), "--target", str(go_dir), "--worker", str(WORKER), "--fixtures", str(FIXTURES), "--aux-manifest", str(AUX_MANIFEST), "--aux-root", str(ROOT), "--mysql", "--worker-db-user", w_go_user, "--worker-db-pass", w_go_pass],
+                    env=go_env,
+                    capture_output=True,
+                    text=True,
+                )
+                go_rep = json.loads(res_go.stdout) if res_go.stdout.strip().startswith("{") else {}
+                go_miso = go_rep.get("mysql_isolation", {})
+                check(
+                    res_go.returncode == 2
+                    and "F05-13" in res_go.stdout
+                    and go_miso.get("worker_grants_allowlist_ok") is False
+                    and go_miso.get("worker_grant_option_absent") is False,
+                    "C4-P102-2-GRANT-OPTION: Concessão WITH GRANT OPTION é detectada e rejeitada em F05-13",
+                    res_go.stdout[-400:],
+                )
+            finally:
+                subprocess.run([PHP_BIN, "-r", drop_code, creds["host"], str(creds["port"]), creds["user"], creds["pass"], w_go_user], check=False)
+
+            # -----------------------------------------------------------------
+            # C4-P101-1..7: Mutações do estado operacional inicial no caminho REAL do produtor (REAUD-002 P1-01)
+            # -----------------------------------------------------------------
+            p101_cases = [
+                (
+                    "C4-P101-1-OUTBOX-PROCESSADO",
+                    "[$careerId, $commandUid, $key, $engineCommit, $totalEvs, $envelopeJson, 'pendente', $receivedAt]",
+                    "[$careerId, $commandUid, $key, $engineCommit, $totalEvs, $envelopeJson, 'processado', $receivedAt]",
+                    "estado_not_pendente",
+                ),
+                (
+                    "C4-P101-2-OUTBOX-TENTATIVAS",
+                    "INSERT INTO rumo10_f01_outbox (carreira_id, command_uid, chave, engine_commit, total_eventos, payload_json, estado, received_at_utc, persisted_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP(6))",
+                    "INSERT INTO rumo10_f01_outbox (carreira_id, command_uid, chave, engine_commit, total_eventos, payload_json, estado, tentativas, received_at_utc, persisted_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, CURRENT_TIMESTAMP(6))",
+                    "tentativas_not_zero",
+                ),
+                (
+                    "C4-P101-3-OUTBOX-ERRO",
+                    "INSERT INTO rumo10_f01_outbox (carreira_id, command_uid, chave, engine_commit, total_eventos, payload_json, estado, received_at_utc, persisted_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP(6))",
+                    "INSERT INTO rumo10_f01_outbox (carreira_id, command_uid, chave, engine_commit, total_eventos, payload_json, estado, erro, received_at_utc, persisted_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, 'initial_err', ?, CURRENT_TIMESTAMP(6))",
+                    "erro_not_null",
+                ),
+                (
+                    "C4-P101-4-OUTBOX-PROJECTED-AT",
+                    "INSERT INTO rumo10_f01_outbox (carreira_id, command_uid, chave, engine_commit, total_eventos, payload_json, estado, received_at_utc, persisted_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP(6))",
+                    "INSERT INTO rumo10_f01_outbox (carreira_id, command_uid, chave, engine_commit, total_eventos, payload_json, estado, received_at_utc, persisted_at_utc, projected_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP(6), CURRENT_TIMESTAMP(6))",
+                    "projected_at_utc_not_null",
+                ),
+                (
+                    "C4-P101-5-OUTBOX-TIMESTAMPS",
+                    "[$careerId, $commandUid, $key, $engineCommit, $totalEvs, $envelopeJson, 'pendente', $receivedAt]",
+                    "[$careerId, $commandUid, $key, $engineCommit, $totalEvs, $envelopeJson, 'pendente', '2020-01-01 00:00:00.000000']",
+                    "inconsistent_utc_timestamps",
+                ),
+                (
+                    "C4-P101-6-OUTBOX-CMD-UID-MISMATCH",
+                    "[$careerId, $commandUid, $key, $engineCommit, $totalEvs, $envelopeJson, 'pendente', $receivedAt]",
+                    "[$careerId, CanonicalIdentity::uuidV4(), $key, $engineCommit, $totalEvs, $envelopeJson, 'pendente', $receivedAt]",
+                    "command_uid_response_mismatch",
+                ),
+                (
+                    "C4-P101-7-OUTBOX-PAYLOAD-DRIFT",
+                    "[$careerId, $commandUid, $key, $engineCommit, $totalEvs, $envelopeJson, 'pendente', $receivedAt]",
+                    "[$careerId, $commandUid, $key, $engineCommit, $totalEvs + 1, $envelopeJson, 'pendente', $receivedAt]",
+                    "total_eventos_mismatch",
+                ),
+            ]
+            for label, needle, replacement, expected_reason in p101_cases:
+                pdir = tmp / label.lower()
+                prepo = pdir / "repo"
+                subprocess.run(["git", "clone", "--quiet", "--shared", str(ROOT), str(prepo)], check=True)
+                subprocess.run(["git", "-C", str(prepo), "checkout", "--quiet", head], check=True)
+                rf = prepo / "app" / "Repository.php"
+                rsrc = rf.read_text(encoding="utf-8")
+                if needle not in rsrc:
+                    check(False, f"{label}: âncora não encontrada em app/Repository.php")
+                    continue
+                rf.write_text(rsrc.replace(needle, replacement, 1), encoding="utf-8")
+                subprocess.run(["git", "-C", str(prepo), "config", "user.email", "test@example.invalid"], check=True)
+                subprocess.run(["git", "-C", str(prepo), "config", "user.name", "Test"], check=True)
+                subprocess.run(["git", "-C", str(prepo), "add", "app/Repository.php"], check=True)
+                subprocess.run(["git", "-C", str(prepo), "commit", "--quiet", "-m", f"test: {label}"], check=True)
+                phead = git_head(prepo)
+                rp, jp, ep = make_run_and_jobs(pdir, phead, creds, db_name)
+                op = pdir / "sealed"
+                res_p = run_producer(prepo, rp, op, ep, jp, require_f05=True)
+                combined_out = res_p.stderr + res_p.stdout
+                check(
+                    res_p.returncode != 0
+                    and "F05-10" in combined_out
+                    and expected_reason in combined_out
+                    and not (op / "release.tar.gz").exists()
+                    and not (op / "candidate.json").exists(),
+                    f"{label}: Produtor recusa emissão de contrato em F05-10 ({expected_reason}) sem gerar artefato",
+                    combined_out[:350],
+                )
 
             fc_dir = tmp / "a4_fail_closed"
             fc_dir.mkdir()
@@ -586,7 +743,7 @@ def main() -> int:
         print(f"Disposable DB `{db_name}` dropped cleanly.")
 
     print("\n=======================================================")
-    print(f"RESULTADO MATRIZ OPS-CONTRACT-001-G1-C3: {passed} PASS | {failed} FAIL")
+    print(f"RESULTADO MATRIZ OPS-CONTRACT-001-G1-C4: {passed} PASS | {failed} FAIL")
     print("=======================================================")
     return 0 if failed == 0 else 1
 
