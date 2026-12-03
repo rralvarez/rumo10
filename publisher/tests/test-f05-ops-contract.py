@@ -1,4 +1,4 @@
-"""Matriz positiva, negativa (A..H), outbox matches=[], isolamento e P2 para R10-F05-OPS-CONTRACT-001-G1-C1.
+"""Matriz positiva, negativa (A..H), outbox matches=[], snapshot 53 colunas/4 fronteiras, isolamento e P2 para R10-F05-OPS-CONTRACT-001-G1-C3.
 
 Executa localmente com MySQL descartável isolado (sem apresentar como CI oficial).
 """
@@ -187,7 +187,7 @@ def main() -> int:
     head = git_head(ROOT)
     creds = load_local_mysql_creds()
     db_name = f"rumo10_disposable_ops_c1_{secrets.token_hex(4)}"
-    print(f"=== MATRIZ COMPLETA R10-F05-OPS-CONTRACT-001-G1-C2 (HEAD={head[:12]}, DB={db_name}) ===")
+    print(f"=== MATRIZ COMPLETA R10-F05-OPS-CONTRACT-001-G1-C3 (HEAD={head[:12]}, DB={db_name}) ===")
 
     manage_disposable_db(creds, db_name, create=True)
     try:
@@ -204,6 +204,7 @@ def main() -> int:
             res_p1 = run_producer(ROOT, run_p1, out_p1, env_p1, jobs_p1, require_f05=True)
             cand_p1 = json.loads((out_p1 / "candidate.json").read_text(encoding="utf-8")) if (out_p1 / "candidate.json").is_file() else {}
             proof_p1 = cand_p1.get("f05_contract_proof", {})
+            bounds_p1 = proof_p1.get("snapshot_boundaries", {})
             check(
                 res_p1.returncode == 0
                 and cand_p1.get("data_contracts") == ["rumo10-development-v3", "rumo10-discipline-f05-v1"]
@@ -211,9 +212,12 @@ def main() -> int:
                 and proof_p1.get("mysql_verified") is True
                 and proof_p1.get("checks_passed") == 12
                 and proof_p1.get("checks_total") == 12
+                and bounds_p1.get("total_columns_audited") == 53
+                and bool(bounds_p1.get("boundary_1_original_sha256"))
+                and bounds_p1.get("boundary_1_original_sha256") == bounds_p1.get("boundary_2_replay_sha256") == bounds_p1.get("boundary_3_stale_sha256") == bounds_p1.get("boundary_4_reload_sha256")
                 and proof_p1.get("package_sha256") == cand_p1.get("package_sha256")
                 and proof_p1.get("commit") == head,
-                "P1: Candidato funcional atual aprova 12/12 controles em MySQL descartável sobre bytes extraídos de release.tar.gz",
+                "P1: Candidato funcional atual aprova 12/12 controles (53 colunas / 4 fronteiras) em MySQL descartável sobre bytes de release.tar.gz",
                 res_p1.stderr[:300],
             )
 
@@ -299,8 +303,9 @@ def main() -> int:
                     res_probe.returncode == 0
                     and pinfo.get("has_tokens") is False
                     and pinfo.get("mysql_ddl_denied") is True
-                    and pinfo.get("mysql_sys_denied") is True,
-                    "ISO-A2: Credencial MySQL efêmera do worker bloqueia DDL (CREATE TABLE) e acesso a mysql.user em MySQL 8.0.44",
+                    and pinfo.get("mysql_sys_denied") is True
+                    and pinfo.get("mysql_global_privs_absent") is True,
+                    "ISO-A2: Credencial MySQL efêmera do worker bloqueia DDL, mysql.user e não possui privilégios globais em MySQL 8.0.44",
                     res_probe.stdout[:300],
                 )
             finally:
@@ -322,15 +327,40 @@ def main() -> int:
             )
             check(
                 res_fc.returncode != 0
-                and "OS UID isolation" in (res_fc.stderr + res_fc.stdout)
+                and ("DB_ADMIN_SOCKET" in (res_fc.stderr + res_fc.stdout) or "OS UID isolation" in (res_fc.stderr + res_fc.stdout))
                 and not (o_fc / "release.tar.gz").exists(),
-                "ISO-A4-FAIL-CLOSED: Produtor falha fechado sem gerar artefato quando o isolamento OS/UID não está disponível",
+                "ISO-A4-FAIL-CLOSED: Produtor falha fechado sem gerar artefato quando o isolamento OS/UID ou socket admin não está disponível",
                 res_fc.stderr[:300],
             )
 
             # -----------------------------------------------------------------
-            # CONTROLES NEGATIVOS TRANSACIONAIS ADICIONAIS (Unidade B — 4 mutações sem mudar contagem de linhas)
+            # CONTROLES NEGATIVOS TRANSACIONAIS (B-NEG-1..4 + C3-NEG-1..3 + C3-NEG-4-NO-ADMIN-FALLBACK)
             # -----------------------------------------------------------------
+            c3_fb_dir = tmp / "c3_no_admin_fallback"
+            export_commit(head, c3_fb_dir)
+            fb_env = os.environ.copy()
+            fb_env.update({"DB_HOST": "127.0.0.1", "DB_PORT": str(creds["port"]), "DB_DATABASE": db_name, "DB_USERNAME": creds["user"], "DB_PASSWORD": creds["pass"]})
+            res_fb_missing = subprocess.run(
+                [PHP_BIN, str(SUPERVISOR), "--target", str(c3_fb_dir), "--worker", str(WORKER), "--fixtures", str(FIXTURES), "--aux-manifest", str(AUX_MANIFEST), "--aux-root", str(ROOT), "--mysql"],
+                env=fb_env,
+                capture_output=True,
+                text=True,
+            )
+            res_fb_root = subprocess.run(
+                [PHP_BIN, str(SUPERVISOR), "--target", str(c3_fb_dir), "--worker", str(WORKER), "--fixtures", str(FIXTURES), "--aux-manifest", str(AUX_MANIFEST), "--aux-root", str(ROOT), "--mysql", "--worker-db-user", "root", "--worker-db-pass", creds["pass"]],
+                env=fb_env,
+                capture_output=True,
+                text=True,
+            )
+            check(
+                res_fb_missing.returncode != 0
+                and "--worker-db-user" in (res_fb_missing.stderr + res_fb_missing.stdout)
+                and res_fb_root.returncode != 0
+                and "--worker-db-user" in (res_fb_root.stderr + res_fb_root.stdout),
+                "C3-NEG-4-NO-ADMIN-FALLBACK: Supervisor recusa falha fechada sem --worker-db-user dedicado ou com usuário admin/root",
+                (res_fb_missing.stdout + " | " + res_fb_root.stdout)[:300],
+            )
+
             trans_cases = [
                 (
                     "B-NEG-1-DECISAO",
@@ -356,30 +386,54 @@ def main() -> int:
                     "if($version!==$g['version']) { $this->query(\"UPDATE rumo10_universos SET estado_json=JSON_SET(estado_json,'$.tampered_stale',true) WHERE carreira_id=?\",[$g['id']]); $this->db->commit(); throw new InvalidArgumentException('Esta tela ficou desatualizada. Recarregue antes de escolher.'); }",
                     "rumo10_universos",
                 ),
+                (
+                    "C3-NEG-1-OUTBOX-TENTATIVAS",
+                    "if($cachedResp) {",
+                    "if($cachedResp) { $this->query(\"UPDATE rumo10_f01_outbox SET tentativas=tentativas+1 WHERE carreira_id=(SELECT id FROM rumo10_carreiras WHERE conta_id=?) LIMIT 1\",[$account]); $this->db->commit(); $this->db->beginTransaction();",
+                    "rumo10_f01_outbox",
+                ),
+                (
+                    "C3-NEG-2-RELOAD-MUTATION",
+                    "if($snapshot) return json_decode($snapshot,true,512,JSON_THROW_ON_ERROR);",
+                    "if($snapshot) { if(!$lock) { $this->query(\"UPDATE rumo10_carreiras SET handicap=CONCAT(COALESCE(handicap,''),'R') WHERE id=?\",[$c['id']]); } return json_decode($snapshot,true,512,JSON_THROW_ON_ERROR); }",
+                    "rumo10_carreiras",
+                ),
+                (
+                    "C3-NEG-3-OUTBOX-OPS-FIELDS",
+                    "if($cachedResp) {",
+                    "if($cachedResp) { $this->query(\"UPDATE rumo10_f01_outbox SET erro='silent_err', received_at_utc='2026-01-01 00:00:00.000000', persisted_at_utc='2026-01-01 00:00:01.000000', projected_at_utc='2026-01-01 00:00:02.000000' WHERE carreira_id=(SELECT id FROM rumo10_carreiras WHERE conta_id=?) LIMIT 1\",[$account]); $this->db->commit(); $this->db->beginTransaction();",
+                    "rumo10_f01_outbox",
+                ),
             ]
-            for label, needle, replacement, expected_table in trans_cases:
-                tdir = tmp / label.lower()
-                export_commit(head, tdir)
-                rep_file = tdir / "app" / "Repository.php"
-                rep_src = rep_file.read_text(encoding="utf-8")
-                if needle not in rep_src:
-                    check(False, f"{label}: âncora não encontrada em app/Repository.php")
-                    continue
-                rep_src = rep_src.replace(needle, replacement, 1)
-                rep_file.write_text(rep_src, encoding="utf-8")
-                t_env = os.environ.copy()
-                t_env.update({"DB_HOST": "127.0.0.1", "DB_PORT": str(creds["port"]), "DB_DATABASE": db_name, "DB_USERNAME": creds["user"], "DB_PASSWORD": creds["pass"]})
-                res_t = subprocess.run(
-                    [PHP_BIN, str(SUPERVISOR), "--target", str(tdir), "--worker", str(WORKER), "--fixtures", str(FIXTURES), "--aux-manifest", str(AUX_MANIFEST), "--aux-root", str(ROOT), "--mysql"],
-                    env=t_env,
-                    capture_output=True,
-                    text=True,
-                )
-                check(
-                    res_t.returncode == 2 and "F05-09" in res_t.stdout and expected_table in res_t.stdout,
-                    f"{label}: Mutação silenciosa em {expected_table} (sem mudar contagem) é detectada e rejeitada em F05-09",
-                    res_t.stdout[-400:],
-                )
+            w_neg_user = f"f05_n_{secrets.token_hex(4)}"
+            w_neg_pass = secrets.token_hex(12)
+            subprocess.run([PHP_BIN, "-r", grant_code, creds["host"], str(creds["port"]), creds["user"], creds["pass"], db_name, w_neg_user, w_neg_pass], check=True)
+            try:
+                for label, needle, replacement, expected_table in trans_cases:
+                    tdir = tmp / label.lower()
+                    export_commit(head, tdir)
+                    rep_file = tdir / "app" / "Repository.php"
+                    rep_src = rep_file.read_text(encoding="utf-8")
+                    if needle not in rep_src:
+                        check(False, f"{label}: âncora não encontrada em app/Repository.php")
+                        continue
+                    rep_src = rep_src.replace(needle, replacement, 1)
+                    rep_file.write_text(rep_src, encoding="utf-8")
+                    t_env = os.environ.copy()
+                    t_env.update({"DB_HOST": "127.0.0.1", "DB_PORT": str(creds["port"]), "DB_DATABASE": db_name, "DB_USERNAME": creds["user"], "DB_PASSWORD": creds["pass"]})
+                    res_t = subprocess.run(
+                        [PHP_BIN, str(SUPERVISOR), "--target", str(tdir), "--worker", str(WORKER), "--fixtures", str(FIXTURES), "--aux-manifest", str(AUX_MANIFEST), "--aux-root", str(ROOT), "--mysql", "--worker-db-user", w_neg_user, "--worker-db-pass", w_neg_pass],
+                        env=t_env,
+                        capture_output=True,
+                        text=True,
+                    )
+                    check(
+                        res_t.returncode == 2 and "F05-09" in res_t.stdout and expected_table in res_t.stdout,
+                        f"{label}: Mutação silenciosa em {expected_table} (53 colunas / 4 fronteiras) é detectada e rejeitada em F05-09",
+                        res_t.stdout[-400:],
+                    )
+            finally:
+                subprocess.run([PHP_BIN, "-r", drop_code, creds["host"], str(creds["port"]), creds["user"], creds["pass"], w_neg_user], check=False)
 
             # -----------------------------------------------------------------
             # NEG-A: Writer anterior (47c77158) declarando falsamente o contrato F05 -> REJEITADO
@@ -532,7 +586,7 @@ def main() -> int:
         print(f"Disposable DB `{db_name}` dropped cleanly.")
 
     print("\n=======================================================")
-    print(f"RESULTADO MATRIZ OPS-CONTRACT-001-G1-C1: {passed} PASS | {failed} FAIL")
+    print(f"RESULTADO MATRIZ OPS-CONTRACT-001-G1-C3: {passed} PASS | {failed} FAIL")
     print("=======================================================")
     return 0 if failed == 0 else 1
 

@@ -107,6 +107,8 @@ jobs:
           MYSQL_ROOT_PASSWORD: synthetic-ci-only
           MYSQL_DATABASE: rumo_compatible_synthetic
         ports: ['3306:3306']
+        volumes:
+          - /tmp/r10-mysql-admin:/var/run/mysqld
         options: >-
           --health-cmd="mysqladmin ping -psynthetic-ci-only"
           --health-interval=10s --health-timeout=5s --health-retries=10
@@ -119,13 +121,25 @@ jobs:
           path: source
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: d66bbc1ae910f8afd337a886677fd0bc6ee7848e
+          ref: 4e647b208717a7263b01fabed447a9ce4d83f91d
           persist-credentials: false
           path: trusted
       - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
         with:
           php-version: '8.4'
           extensions: mbstring, pdo_mysql
+      - name: Harden MySQL admin socket boundary
+        run: |
+          set -euo pipefail
+          sudo chown "$(id -u):$(id -g)" /tmp/r10-mysql-admin
+          sudo chmod 0700 /tmp/r10-mysql-admin
+          test -S /tmp/r10-mysql-admin/mysqld.sock
+          ! sudo -n -u nobody test -r /tmp/r10-mysql-admin/mysqld.sock
+          php -r '
+            $pdo = new PDO("mysql:unix_socket=/tmp/r10-mysql-admin/mysqld.sock;charset=utf8mb4", "root", "synthetic-ci-only", [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+            $pdo->exec("DROP USER IF EXISTS '\''root'\''@'\''%'\'', '\''root'\''@'\''127.0.0.1'\''");
+            $pdo->exec("FLUSH PRIVILEGES");
+          '
       - name: Obtain exact completed run metadata
         env:
           GH_TOKEN: ${{ github.token }}
@@ -142,6 +156,7 @@ jobs:
           DB_DATABASE: rumo_compatible_synthetic
           DB_USERNAME: root
           DB_PASSWORD: synthetic-ci-only
+          DB_ADMIN_SOCKET: /tmp/r10-mysql-admin/mysqld.sock
         run: python trusted/publisher/bin/main-release.py source /tmp/run.json "/tmp/sealed-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --jobs /tmp/jobs.json --require-f05-contract --require-os-isolation --worker-user nobody
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
