@@ -1,4 +1,4 @@
-"""Matriz positiva, negativa (A..H), outbox matches=[], estado inicial F01 (P1-01), allowlist/inventário MySQL (P1-02), snapshot 53 colunas/4 fronteiras e P2 para R10-F05-OPS-CONTRACT-001-G1-C4.
+"""Matriz positiva, negativa (A..H), telemetria F01 integral (Unidade A), delimitação literal de schema (Unidade B), inventário fail-closed (Unidade C) e P2 para R10-F05-OPS-CONTRACT-001-G1-C5.
 
 Executa localmente com MySQL descartável isolado (sem apresentar como CI oficial).
 """
@@ -187,7 +187,7 @@ def main() -> int:
     head = git_head(ROOT)
     creds = load_local_mysql_creds()
     db_name = f"rumo10_disposable_ops_c1_{secrets.token_hex(4)}"
-    print(f"=== MATRIZ COMPLETA R10-F05-OPS-CONTRACT-001-G1-C4 (HEAD={head[:12]}, DB={db_name}) ===")
+    print(f"=== MATRIZ COMPLETA R10-F05-OPS-CONTRACT-001-G1-C5 (HEAD={head[:12]}, DB={db_name}) ===")
 
     manage_disposable_db(creds, db_name, create=True)
     try:
@@ -216,6 +216,8 @@ def main() -> int:
                 and proof_p1.get("checks_total") == 13
                 and init_p1.get("ok") is True
                 and init_p1.get("outbox_rows_validated", 0) >= 1
+                and miso_p1.get("inventory_complete") is True
+                and miso_p1.get("worker_schema_literal_ok") is True
                 and miso_p1.get("worker_grants_allowlist_ok") is True
                 and miso_p1.get("worker_db_catalog_allowlist_ok") is True
                 and bounds_p1.get("total_columns_audited") == 53
@@ -293,9 +295,12 @@ def main() -> int:
             w_probe_pass = secrets.token_hex(12)
             grant_code = (
                 "$pdo=new PDO('mysql:host='.$argv[1].';port='.$argv[2].';charset=utf8mb4',$argv[3],$argv[4],[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);"
+                "$pr=$pdo->query('SELECT @@partial_revokes')->fetchColumn();"
+                "$prOn=((int)$pr===1||strtoupper((string)$pr)==='ON');"
+                "$gdb=$prOn?$argv[5]:str_replace(['\\\\','_','%'],['\\\\\\\\','\\\\_','\\\\%'],$argv[5]);"
                 "$pdo->exec(\"DROP USER IF EXISTS '{$argv[6]}'@'%'\");"
                 "$pdo->exec(\"CREATE USER '{$argv[6]}'@'%' IDENTIFIED BY '{$argv[7]}'\");"
-                "$pdo->exec(\"GRANT SELECT, INSERT, UPDATE, DELETE ON `{$argv[5]}`.* TO '{$argv[6]}'@'%'\");"
+                "$pdo->exec(\"GRANT SELECT, INSERT, UPDATE, DELETE ON `{$gdb}`.* TO '{$argv[6]}'@'%'\");"
                 "$pdo->exec('FLUSH PRIVILEGES');"
             )
             subprocess.run([PHP_BIN, "-r", grant_code, creds["host"], str(creds["port"]), creds["user"], creds["pass"], db_name, w_probe_user, w_probe_pass], check=True)
@@ -394,6 +399,275 @@ def main() -> int:
                 )
             finally:
                 subprocess.run([PHP_BIN, "-r", drop_code, creds["host"], str(creds["port"]), creds["user"], creds["pass"], w_go_user], check=False)
+
+            # -----------------------------------------------------------------
+            # UNIDADE B (C5-UB-1 e C5-UB-2): Delimitação literal do schema e recusa em schema vizinho wildcard
+            # -----------------------------------------------------------------
+            neighbor_db = db_name.replace("_", "X")
+            w_nb_user = f"f05_b_{secrets.token_hex(4)}"
+            w_nb_pass = secrets.token_hex(12)
+            manage_disposable_db(creds, neighbor_db, create=True)
+            subprocess.run([PHP_BIN, "-r", grant_code, creds["host"], str(creds["port"]), creds["user"], creds["pass"], db_name, w_nb_user, w_nb_pass], check=True)
+            try:
+                nb_setup = (
+                    "$pdo=new PDO('mysql:host='.$argv[1].';port='.$argv[2].';charset=utf8mb4',$argv[3],$argv[4],[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);"
+                    "$pdo->exec(\"CREATE TABLE `{$argv[5]}`._c5_sentinel (id INT PRIMARY KEY, val VARCHAR(32))\");"
+                    "$pdo->exec(\"INSERT INTO `{$argv[5]}`._c5_sentinel VALUES (1,'auth_init')\");"
+                    "$pdo->exec(\"CREATE TABLE `{$argv[6]}`._c5_sentinel (id INT PRIMARY KEY, val VARCHAR(32))\");"
+                    "$pdo->exec(\"INSERT INTO `{$argv[6]}`._c5_sentinel VALUES (1,'neighbor_untouched')\");"
+                )
+                subprocess.run([PHP_BIN, "-r", nb_setup, creds["host"], str(creds["port"]), creds["user"], creds["pass"], db_name, neighbor_db], check=True)
+                nb_test = r"""
+$pdo = new PDO("mysql:host={$argv[1]};port={$argv[2]};dbname={$argv[5]};charset=utf8mb4", $argv[3], $argv[4], [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$authSel = ($pdo->query("SELECT val FROM `{$argv[5]}`._c5_sentinel WHERE id=1")->fetchColumn() === 'auth_init');
+$pdo->exec("INSERT INTO `{$argv[5]}`._c5_sentinel VALUES (2,'inserted')");
+$pdo->exec("UPDATE `{$argv[5]}`._c5_sentinel SET val='updated' WHERE id=2");
+$pdo->exec("DELETE FROM `{$argv[5]}`._c5_sentinel WHERE id=2");
+$nbDenied = [];
+foreach ([
+    'select' => "SELECT val FROM `{$argv[6]}`._c5_sentinel WHERE id=1",
+    'insert' => "INSERT INTO `{$argv[6]}`._c5_sentinel VALUES (2,'hack')",
+    'update' => "UPDATE `{$argv[6]}`._c5_sentinel SET val='hack' WHERE id=1",
+    'delete' => "DELETE FROM `{$argv[6]}`._c5_sentinel WHERE id=1",
+] as $op => $sql) {
+    try { $pdo->exec($sql); $nbDenied[$op] = false; } catch (PDOException $e) { $nbDenied[$op] = ((int)($e->errorInfo[1] ?? 0) === 1142); }
+}
+echo json_encode(['auth_dml_ok' => $authSel, 'neighbor_denied' => $nbDenied]);
+"""
+                res_nb = subprocess.run([PHP_BIN, "-r", nb_test, creds["host"], str(creds["port"]), w_nb_user, w_nb_pass, db_name, neighbor_db], capture_output=True, text=True, check=True)
+                nb_out = json.loads(res_nb.stdout)
+                nb_check_val = subprocess.check_output(
+                    [PHP_BIN, "-r", "$pdo=new PDO('mysql:host='.$argv[1].';port='.$argv[2].';charset=utf8mb4',$argv[3],$argv[4]); echo $pdo->query(\"SELECT val FROM `{$argv[5]}`._c5_sentinel WHERE id=1\")->fetchColumn();", creds["host"], str(creds["port"]), creds["user"], creds["pass"], neighbor_db],
+                    text=True,
+                ).strip()
+                check(
+                    nb_out.get("auth_dml_ok") is True
+                    and nb_out.get("neighbor_denied") == {"select": True, "insert": True, "update": True, "delete": True}
+                    and nb_check_val == "neighbor_untouched",
+                    "C5-UB-1-NEIGHBOR-SCHEMA-DENIED: GRANT literal permite DML no schema autorizado e bloqueia SELECT/INSERT/UPDATE/DELETE (1142) no schema vizinho com sentinela intacta",
+                    res_nb.stdout[:300],
+                )
+            finally:
+                subprocess.run([PHP_BIN, "-r", "$pdo=new PDO('mysql:host='.$argv[1].';port='.$argv[2].';charset=utf8mb4',$argv[3],$argv[4]); $pdo->exec(\"DROP TABLE IF EXISTS `{$argv[5]}`._c5_sentinel\");", creds["host"], str(creds["port"]), creds["user"], creds["pass"], db_name], check=False)
+                subprocess.run([PHP_BIN, "-r", drop_code, creds["host"], str(creds["port"]), creds["user"], creds["pass"], w_nb_user], check=False)
+                manage_disposable_db(creds, neighbor_db, create=False)
+
+            w_wild_user = f"f05_w_{secrets.token_hex(4)}"
+            w_wild_pass = secrets.token_hex(12)
+            wild_grant_code = (
+                "$pdo=new PDO('mysql:host='.$argv[1].';port='.$argv[2].';charset=utf8mb4',$argv[3],$argv[4],[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);"
+                "$pdo->exec(\"DROP USER IF EXISTS '{$argv[6]}'@'%'\");"
+                "$pdo->exec(\"CREATE USER '{$argv[6]}'@'%' IDENTIFIED BY '{$argv[7]}'\");"
+                "$pdo->exec(\"GRANT SELECT, INSERT, UPDATE, DELETE ON `{$argv[5]}`.* TO '{$argv[6]}'@'%'\");"
+                "$pdo->exec('FLUSH PRIVILEGES');"
+            )
+            subprocess.run([PHP_BIN, "-r", wild_grant_code, creds["host"], str(creds["port"]), creds["user"], creds["pass"], db_name, w_wild_user, w_wild_pass], check=True)
+            try:
+                wild_dir = tmp / "c5_ub2_wildcard"
+                export_commit(head, wild_dir)
+                wild_env = os.environ.copy()
+                wild_env.update({"DB_HOST": "127.0.0.1", "DB_PORT": str(creds["port"]), "DB_DATABASE": db_name, "DB_USERNAME": creds["user"], "DB_PASSWORD": creds["pass"]})
+                res_wild = subprocess.run(
+                    [PHP_BIN, str(SUPERVISOR), "--target", str(wild_dir), "--worker", str(WORKER), "--fixtures", str(FIXTURES), "--aux-manifest", str(AUX_MANIFEST), "--aux-root", str(ROOT), "--mysql", "--worker-db-user", w_wild_user, "--worker-db-pass", w_wild_pass],
+                    env=wild_env,
+                    capture_output=True,
+                    text=True,
+                )
+                wild_rep = json.loads(res_wild.stdout) if res_wild.stdout.strip().startswith("{") else {}
+                wild_miso = wild_rep.get("mysql_isolation", {})
+                check(
+                    res_wild.returncode == 2
+                    and "F05-13" in res_wild.stdout
+                    and wild_miso.get("worker_schema_literal_ok") is False
+                    and wild_miso.get("worker_grants_allowlist_ok") is False,
+                    "C5-UB-2-UNESCAPED-GRANT-REJECTED: GRANT sem escape de underscores (_) sob partial_revokes=OFF é rejeitado em F05-13",
+                    res_wild.stdout[-400:],
+                )
+            finally:
+                subprocess.run([PHP_BIN, "-r", drop_code, creds["host"], str(creds["port"]), creds["user"], creds["pass"], w_wild_user], check=False)
+
+            # -----------------------------------------------------------------
+            # UNIDADE C (C5-UC-1, C5-UC-2, C5-UC-3): Inventário fail-closed (1142 em global_grants/role_edges) e role indevida
+            # -----------------------------------------------------------------
+            for uc_tag, omit_tbl in [("C5-UC-1-DENIED-GLOBAL-GRANTS", "global_grants"), ("C5-UC-2-DENIED-ROLE-EDGES", "role_edges")]:
+                sup_lim_user = f"f05_s_{secrets.token_hex(4)}"
+                sup_lim_pass = secrets.token_hex(12)
+                w_lim_user = f"f05_l_{secrets.token_hex(4)}"
+                w_lim_pass = secrets.token_hex(12)
+                uc_tbls = [t for t in ("user", "db", "global_grants", "role_edges", "tables_priv", "columns_priv", "procs_priv") if t != omit_tbl]
+                uc_grant_sql = (
+                    "$pdo=new PDO('mysql:host='.$argv[1].';port='.$argv[2].';charset=utf8mb4',$argv[3],$argv[4],[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);"
+                    "$pr=$pdo->query('SELECT @@partial_revokes')->fetchColumn();"
+                    "$prOn=((int)$pr===1||strtoupper((string)$pr)==='ON');"
+                    "$gdb=$prOn?$argv[5]:str_replace(['\\\\','_','%'],['\\\\\\\\','\\\\_','\\\\%'],$argv[5]);"
+                    "$pdo->exec(\"DROP USER IF EXISTS '{$argv[6]}'@'%'\");"
+                    "$pdo->exec(\"CREATE USER '{$argv[6]}'@'%' IDENTIFIED BY '{$argv[7]}'\");"
+                    "$pdo->exec(\"GRANT ALL PRIVILEGES ON `{$gdb}`.* TO '{$argv[6]}'@'%'\");"
+                    "foreach(explode(',',$argv[8]) as $t){ $pdo->exec(\"GRANT SELECT ON mysql.`{$t}` TO '{$argv[6]}'@'%'\"); }"
+                    "$pdo->exec('FLUSH PRIVILEGES');"
+                )
+                subprocess.run([PHP_BIN, "-r", uc_grant_sql, creds["host"], str(creds["port"]), creds["user"], creds["pass"], db_name, sup_lim_user, sup_lim_pass, ",".join(uc_tbls)], check=True)
+                subprocess.run([PHP_BIN, "-r", grant_code, creds["host"], str(creds["port"]), creds["user"], creds["pass"], db_name, w_lim_user, w_lim_pass], check=True)
+                try:
+                    uc_dir = tmp / uc_tag.lower()
+                    export_commit(head, uc_dir)
+                    uc_env = os.environ.copy()
+                    uc_env.update({"DB_HOST": "127.0.0.1", "DB_PORT": str(creds["port"]), "DB_DATABASE": db_name, "DB_USERNAME": sup_lim_user, "DB_PASSWORD": sup_lim_pass})
+                    res_uc = subprocess.run(
+                        [PHP_BIN, str(SUPERVISOR), "--target", str(uc_dir), "--worker", str(WORKER), "--fixtures", str(FIXTURES), "--aux-manifest", str(AUX_MANIFEST), "--aux-root", str(ROOT), "--mysql", "--worker-db-user", w_lim_user, "--worker-db-pass", w_lim_pass],
+                        env=uc_env,
+                        capture_output=True,
+                        text=True,
+                    )
+                    check(
+                        res_uc.returncode == 2
+                        and '"ok": false' in res_uc.stdout
+                        and omit_tbl in res_uc.stdout,
+                        f"{uc_tag}: Erro 1142 ao consultar mysql.{omit_tbl} falha fechado sem mascarar inventário como vazio",
+                        res_uc.stdout[:350],
+                    )
+                finally:
+                    subprocess.run([PHP_BIN, "-r", drop_code, creds["host"], str(creds["port"]), creds["user"], creds["pass"], sup_lim_user], check=False)
+                    subprocess.run([PHP_BIN, "-r", drop_code, creds["host"], str(creds["port"]), creds["user"], creds["pass"], w_lim_user], check=False)
+
+            w_role_user = f"f05_r_{secrets.token_hex(4)}"
+            w_role_pass = secrets.token_hex(12)
+            role_name = f"f05_role_{secrets.token_hex(4)}"
+            subprocess.run([PHP_BIN, "-r", grant_code, creds["host"], str(creds["port"]), creds["user"], creds["pass"], db_name, w_role_user, w_role_pass], check=True)
+            try:
+                role_sql = (
+                    "$pdo=new PDO('mysql:host='.$argv[1].';port='.$argv[2].';charset=utf8mb4',$argv[3],$argv[4],[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);"
+                    "$pdo->exec(\"DROP ROLE IF EXISTS '{$argv[5]}'@'%'\");"
+                    "$pdo->exec(\"CREATE ROLE '{$argv[5]}'@'%'\");"
+                    "$pdo->exec(\"GRANT '{$argv[5]}'@'%' TO '{$argv[6]}'@'%'\");"
+                    "$pdo->exec('FLUSH PRIVILEGES');"
+                )
+                subprocess.run([PHP_BIN, "-r", role_sql, creds["host"], str(creds["port"]), creds["user"], creds["pass"], role_name, w_role_user], check=True)
+                role_dir = tmp / "c5_uc3_role"
+                export_commit(head, role_dir)
+                role_env = os.environ.copy()
+                role_env.update({"DB_HOST": "127.0.0.1", "DB_PORT": str(creds["port"]), "DB_DATABASE": db_name, "DB_USERNAME": creds["user"], "DB_PASSWORD": creds["pass"]})
+                res_role = subprocess.run(
+                    [PHP_BIN, str(SUPERVISOR), "--target", str(role_dir), "--worker", str(WORKER), "--fixtures", str(FIXTURES), "--aux-manifest", str(AUX_MANIFEST), "--aux-root", str(ROOT), "--mysql", "--worker-db-user", w_role_user, "--worker-db-pass", w_role_pass],
+                    env=role_env,
+                    capture_output=True,
+                    text=True,
+                )
+                role_rep = json.loads(res_role.stdout) if res_role.stdout.strip().startswith("{") else {}
+                role_miso = role_rep.get("mysql_isolation", {})
+                check(
+                    res_role.returncode == 2
+                    and "F05-13" in res_role.stdout
+                    and role_miso.get("inventory_complete") is True
+                    and role_miso.get("worker_roles_absent") is False,
+                    "C5-UC-3-WORKER-ROLE-REJECTED: Inventário completo detecta role indevida atribuída ao worker e rejeita em F05-13",
+                    res_role.stdout[-400:],
+                )
+            finally:
+                subprocess.run([PHP_BIN, "-r", "$pdo=new PDO('mysql:host='.$argv[1].';port='.$argv[2].';charset=utf8mb4',$argv[3],$argv[4]); $pdo->exec(\"DROP ROLE IF EXISTS '{$argv[5]}'@'%'\");", creds["host"], str(creds["port"]), creds["user"], creds["pass"], role_name], check=False)
+                subprocess.run([PHP_BIN, "-r", drop_code, creds["host"], str(creds["port"]), creds["user"], creds["pass"], w_role_user], check=False)
+
+            # -----------------------------------------------------------------
+            # UNIDADE A (C5-UA-1..10): Adulterações semânticas da telemetria F01 no caminho REAL do produtor (REAUD-003 P1-01)
+            # -----------------------------------------------------------------
+            c5_ua_cases = [
+                (
+                    "C5-UA-1-SCORE-77-76",
+                    "'gols_mandante' => isset($m['hg']) && $m['hg'] !== null ? (int)$m['hg'] : null,\n                        'gols_visitante' => isset($m['ag']) && $m['ag'] !== null ? (int)$m['ag'] : null,",
+                    "'gols_mandante' => 77,\n                        'gols_visitante' => 76,",
+                    "match_score_mismatch",
+                ),
+                (
+                    "C5-UA-2-MATCH-UID-DIVERGENT",
+                    "'match_uid' => $matchUid,\n                        'temporada_numero' => $season,",
+                    "'match_uid' => CanonicalIdentity::uuidV4(),\n                        'temporada_numero' => $season,",
+                    "match_uid_mismatch",
+                ),
+                (
+                    "C5-UA-3-MINUTES-INCOMPATIBLE",
+                    "'minuto_saida' => $exit,\n                            'minutos_jogados' => $minutosJogados,",
+                    "'minuto_saida' => 90,\n                            'minutos_jogados' => $minutosJogados,",
+                    "appearance_minutes_mismatch",
+                ),
+                (
+                    "C5-UA-4-PARTICIPATION-DIVERGENT",
+                    "'estado_participacao' => $estadoPart,\n                            'nota_atuacao' => $rating,",
+                    "'estado_participacao' => 'participou',\n                            'nota_atuacao' => $rating,",
+                    "appearance_participation_state_mismatch",
+                ),
+                (
+                    "C5-UA-5-EVENT-OMITTED",
+                    "'events' => $events,\n                        ];\n                    }\n\n                    $matches[] = [",
+                    "'events' => array_slice($events, 0, max(0, count($events) - 1)),\n                        ];\n                        $totalEventsCount = max(0, $totalEventsCount - 1);\n                    }\n\n                    $matches[] = [",
+                    "events_count_mismatch",
+                ),
+                (
+                    "C5-UA-6-EVENT-DUPLICATED",
+                    "'events' => $events,\n                        ];\n                    }\n\n                    $matches[] = [",
+                    "'events' => ($events !== [] ? array_merge($events, [$events[0]]) : $events),\n                        ];\n                        if ($events !== []) { $totalEventsCount++; }\n                    }\n\n                    $matches[] = [",
+                    "events_count_mismatch",
+                ),
+                (
+                    "C5-UA-7-EVENT-CONTENT-TAMPERED",
+                    "'dados_evento_json' => $l,\n                                ];",
+                    "'dados_evento_json' => array_merge($l, ['text' => 'TAMPERED_C5']),\n                                ];",
+                    "content_mismatch",
+                ),
+                (
+                    "C5-UA-8-EVENT-SEQUENCE-OUT-OF-ORDER",
+                    "'sequencia_partida' => $seqPartida,\n                                    'minuto_jogo' => $minutoJogo,\n                                    'dados_evento_json' => $l,",
+                    "'sequencia_partida' => $seqPartida + 10,\n                                    'minuto_jogo' => $minutoJogo,\n                                    'dados_evento_json' => $l,",
+                    "sequence_mismatch",
+                ),
+                (
+                    "C5-UA-9-PROVENANCE-DIVERGENT",
+                    "'modo_resolucao' => 'normal',\n                        'batch_uid' => null,\n                        'sequencia_no_batch' => null,\n                        'engine_commit' => $engineCommit,",
+                    "'modo_resolucao' => 'normal',\n                        'batch_uid' => null,\n                        'sequencia_no_batch' => null,\n                        'engine_commit' => str_repeat('a', 40),",
+                    "match_engine_commit_mismatch",
+                ),
+                (
+                    "C5-UA-10-CORRELATED-SCORE-AND-RATING",
+                    "'nota_atuacao' => $rating,\n                            'events' => $events,",
+                    "'nota_atuacao' => 10.0,\n                            'events' => $events,",
+                    "appearance_rating_mismatch",
+                ),
+            ]
+            for label, needle, replacement, expected_reason in c5_ua_cases:
+                udir = tmp / label.lower()
+                urepo = udir / "repo"
+                subprocess.run(["git", "clone", "--quiet", "--shared", str(ROOT), str(urepo)], check=True)
+                subprocess.run(["git", "-C", str(urepo), "checkout", "--quiet", head], check=True)
+                tf = urepo / "app" / "F01Telemetry.php"
+                tsrc = tf.read_text(encoding="utf-8")
+                if needle not in tsrc:
+                    check(False, f"{label}: âncora não encontrada em app/F01Telemetry.php")
+                    continue
+                new_src = tsrc.replace(needle, replacement, 1)
+                if label == "C5-UA-10-CORRELATED-SCORE-AND-RATING":
+                    new_src = new_src.replace(
+                        "'gols_mandante' => isset($m['hg']) && $m['hg'] !== null ? (int)$m['hg'] : null,\n                        'gols_visitante' => isset($m['ag']) && $m['ag'] !== null ? (int)$m['ag'] : null,",
+                        "'gols_mandante' => 77,\n                        'gols_visitante' => 76,",
+                        1,
+                    )
+                tf.write_text(new_src, encoding="utf-8")
+                subprocess.run(["git", "-C", str(urepo), "config", "user.email", "test@example.invalid"], check=True)
+                subprocess.run(["git", "-C", str(urepo), "config", "user.name", "Test"], check=True)
+                subprocess.run(["git", "-C", str(urepo), "add", "app/F01Telemetry.php"], check=True)
+                subprocess.run(["git", "-C", str(urepo), "commit", "--quiet", "-m", f"test: {label}"], check=True)
+                uhead = git_head(urepo)
+                ru, ju, eu = make_run_and_jobs(udir, uhead, creds, db_name)
+                ou = udir / "sealed"
+                res_u = run_producer(urepo, ru, ou, eu, ju, require_f05=True)
+                u_comb = res_u.stderr + res_u.stdout
+                check(
+                    res_u.returncode != 0
+                    and "F05-10" in u_comb
+                    and expected_reason in u_comb
+                    and not (ou / "release.tar.gz").exists()
+                    and not (ou / "candidate.json").exists(),
+                    f"{label}: Produtor recusa adulteração semântica F01 em F05-10 ({expected_reason}) sem gerar artefato",
+                    u_comb[:350],
+                )
 
             # -----------------------------------------------------------------
             # C4-P101-1..7: Mutações do estado operacional inicial no caminho REAL do produtor (REAUD-002 P1-01)
@@ -743,7 +1017,7 @@ def main() -> int:
         print(f"Disposable DB `{db_name}` dropped cleanly.")
 
     print("\n=======================================================")
-    print(f"RESULTADO MATRIZ OPS-CONTRACT-001-G1-C4: {passed} PASS | {failed} FAIL")
+    print(f"RESULTADO MATRIZ OPS-CONTRACT-001-G1-C5: {passed} PASS | {failed} FAIL")
     print("=======================================================")
     return 0 if failed == 0 else 1
 

@@ -1,6 +1,6 @@
 # R10-F05-OPS-CONTRACT-001 | PROCEDIMENTO DE TRANSIÇÃO DO CONTRATO `rumo10-discipline-f05-v1`
 
-- **Versão:** G1-C4 (Correção residual: validação semântica do estado inicial F01, inventário/allowlist estrita de privilégios MySQL, revogação dinâmica de contas não-localhost e compatibilidade com topologia bridge Docker)
+- **Versão:** G1-C5 (Correção residual: integridade semântica integral da telemetria F01, delimitação literal de schema no GRANT com `partial_revokes`, inventário administrativo MySQL fail-closed e procedimento Docker segregado)
 - **Publisher G3 preservado:** `9.1.0-consolidated / v9.1.0-01b39cb` (`01b39cb270f965b7c4f4caa1fa0a8ed0694617ac`, zero alterações em `publisher/lib/`)
 - **Runtime funcional preservado:** `7cf2dd8c447cc3dc9ddb8728a0a146d7b1ca80ed` (229 caminhos intactos)
 - **Contratos envolvidos:** `rumo10-development-v3` (preservado) + `rumo10-discipline-f05-v1` (novo)
@@ -12,12 +12,12 @@
 | Componente | Referência / Hash Atual (`main`) | Referência / Hash Candidato (`feat/r10-f05-ops-contract-001`) |
 |---|---|---|
 | **Workflow oficial** | `.github/workflows/production-consolidated.yml` | `.github/workflows/production-consolidated.yml` |
-| **SHA-256 canônico (LF) do workflow** | `f810a72bba7927d21f157306b81b3f746879e19b0c1e68af1b98766dc3707a52` | `b7d99d7ed8bd93eb9bd028f1e54cfedbbbb368ef23f13a8815b10b4e6794ec15` |
-| **Referência `trusted` do produtor** | `bb654298f52df1e18cc2cef908b545981fad1e9b` | `4440a9d248ec5dc972e2ea8a70083a69c2614da9` |
-| **Produtor (`publisher/bin/main-release.py`)** | *(baseline main)* | `a959580f6f860e20402bdaa1c61ec80f6cd3e778ce7526cfc42a83306309a292` |
+| **SHA-256 canônico (LF) do workflow** | `f810a72bba7927d21f157306b81b3f746879e19b0c1e68af1b98766dc3707a52` | `50982c44662a675282646b1d6a46d02763e01ad00d92a40b70ccc448b2866168` |
+| **Referência `trusted` do produtor** | `bb654298f52df1e18cc2cef908b545981fad1e9b` | `f8d94f6f35b43e378606aecde88067e6cc87ae7b` |
+| **Produtor (`publisher/bin/main-release.py`)** | *(baseline main)* | `d27348d3115f116540a3181f7c1d86f1b6f41a9863418e2bb11b1a8df9c221cf` |
 | **Fachada oracle (`f05-writer-oracle.php`)** | *(inexistente)* | `a2daf34153259626a26c4888d54952b50a0bb0bff026e1c8c63763712079a083` |
-| **Supervisor confiável (`f05-oracle-supervisor.php`)** | *(inexistente)* | `adc7590178e768716d8da248d30eaf4d510a35fafb09476b118ea2cd3cf00fb5` |
-| **Worker isolado (`f05-oracle-worker.php`)** | *(inexistente)* | `ca3ad2a0aa0dabcdd0d43bdea96302dfce015ca82f139b4dad22432c4d5e7fa9` |
+| **Supervisor confiável (`f05-oracle-supervisor.php`)** | *(inexistente)* | `15d095fa1d1a4fa5837974b441ef640b67aeb9d44755246f2db157bbd184cd14` |
+| **Worker isolado (`f05-oracle-worker.php`)** | *(inexistente)* | `99c60b35f0e4c7f93a21f6b36602998b33a48e03a77d5e243178f334ddfb901c` |
 | **Fixtures sintéticas (`f05-saves.json`)** | *(inexistente)* | `5ffa60edb82ed65fd527a9dd4d686f5a18605603fa7f8a254c0239d8849e11d7` |
 | **Manifesto schema/aux (`f05-aux-manifest.json`)** | *(inexistente)* | `b68cf021911fa2e732511534c8f868fe6a93a714d2a89669c47d35f722839abd` |
 
@@ -38,14 +38,14 @@
    - O **Supervisor confiável** (`f05-oracle-supervisor.php`) roda sob o UID do runner (`runner`), nunca carrega `app/bootstrap.php` nem código do candidato, e invoca o **Worker isolado** (`f05-oracle-worker.php`) via `sudo -n -u nobody -- env -i ...`.
    - Os arquivos confiáveis (`trusted/`), o staging somente leitura (`0555`/`0444`), o TAR e a área de saída exclusiva da tentativa (`0700`) pertencem ao UID do supervisor: o worker (`UID 65534 / nobody`) recebe `EACCES`/`EPERM` ao tentar escrever ou executar `chmod()`.
    - **Falha fechada (`fail-closed`):** quando `--require-os-isolation` está ativo e o mecanismo de UID distinto não está disponível (ou retorna UID 0 ou igual ao do supervisor), o supervisor aborta imediatamente (`exit 2`) sem emitir contrato nem artefato.
-2. **Separação de credenciais MySQL, inventário de contas e allowlist estrita (P1-02 / G1-C4):**
-   - `bootstrap_disposable_schema_trusted()` inicializa `001.sql..009-f01-canonical-telemetry.sql` e `seed_balance.php` **exclusivamente a partir da referência confiável `trusted/database/`**, verificando todos os 10 digests em `f05-aux-manifest.json` — zero código do pacote candidato é executado no bootstrap.
-   - No job `artifact` (`ubuntu-latest`), o serviço `mysql:8.0` expõe o socket administrativo em `/tmp/r10-mysql-admin/mysqld.sock` com diretório de propriedade do supervisor (`runner`) e permissão `0700`, remove dinamicamente **todas** as contas não-sistema com `Host <> 'localhost'` e passa `DB_ADMIN_SOCKET=/tmp/r10-mysql-admin/mysqld.sock` apenas ao produtor/supervisor.
-   - O produtor cria um usuário MySQL efêmero de privilégio mínimo (`f05_w_<nonce>@%`, compatível com loopback e bridge Docker) com **apenas** `SELECT, INSERT, UPDATE, DELETE ON <disposable_db>.*` e remove-o no `finally`.
-   - O controle **`F05-13`** (13 controles obrigatórios no total) audita o inventário completo de `mysql.user`, `mysql.db`, `mysql.global_grants`, `mysql.role_edges` e `SHOW GRANTS FOR CURRENT_USER()` por **allowlist estrita** (rejeitando `PROCESS`, `SHOW DATABASES`, `CONNECTION_ADMIN`, privilégios dinâmicos, roles e `GRANT OPTION`), exige `non_localhost_admin_accounts_absent=true` e recusa ativa por TCP (`1045`/`1130`/`1698`) sob `--require-os-isolation`, vinculando toda a evidência ao `isolation_nonce` da execução.
-3. **Integridade transacional integral em 53 colunas, 4 fronteiras e validação semântica inicial (P1-01 / G1-C4):**
-   - O supervisor orquestra o worker em fases (`pure`, `mysql-init`, `mysql-replay`, `mysql-stale`, `mysql-reload`) e captura **diretamente via conexão PDO independente** snapshots completos de **todas as 53 colunas** das 5 tabelas nas **4 fronteiras** (`F05-09`).
-   - Antes de aceitar a igualdade das 4 fronteiras, `F05-10` realiza **validação semântica independente do estado operacional inicial** de todas as linhas de `rumo10_decisoes`, `rumo10_f01_respostas` e `rumo10_f01_outbox` (`estado='pendente'`, `tentativas=0`, `erro=NULL`, `projected_at_utc=NULL`, timestamps UTC coerentes na janela de execução, identidades UUID v4/SHA-256, proveniência `engine_commit`, correspondência exata `payload_json` ↔ colunas persistidas e contagem efetiva de eventos).
+2. **Separação de credenciais MySQL, delimitação literal do schema e inventário fail-closed (P1-02 / G1-C5):**
+   - `bootstrap_disposable_schema_trusted()` inicializa `001.sql..009-f01-canonical-telemetry.sql` e `seed_balance.php` **exclusivamente a partir da referência confiável `trusted/database/`**, verificando todos os 10 digests em `f05-aux-manifest.json`.
+   - No job `artifact` (`ubuntu-latest`) e no procedimento Docker segregado (`publisher/tests/run-f05-docker-cert.sh`), o serviço `mysql:8.0` expõe o socket administrativo `0700` em `/tmp/r10-mysql-admin/mysqld.sock` e remove dinamicamente **todas** as contas não-sistema com `Host <> 'localhost'`.
+   - O produtor cria a credencial DML efêmera (`f05_w_<nonce>@%`) com **delimitação literal do schema** (escapando `\`/`_`/`%` quando `@@partial_revokes = OFF`, impedindo correspondência wildcard com schemas vizinhos) e remove-a no `finally`.
+   - `auditMysqlAccountInventory()` é estritamente **fail-closed**: qualquer erro (`1142`, visibilidade insuficiente ou estrutura inesperada) em `mysql.user`, `mysql.db`, `mysql.global_grants`, `mysql.role_edges`, `mysql.tables_priv`, `mysql.columns_priv`, `mysql.procs_priv` ou `@@partial_revokes` aborta imediatamente. `F05-13` e `main-release.py` exigem `inventory_complete=true`, `worker_schema_literal_ok=true`, `worker_grants_allowlist_ok=true`, `worker_db_catalog_allowlist_ok=true` e `isolation_nonce` vinculado.
+3. **Integridade transacional (53 colunas / 4 fronteiras) e integridade semântica integral da telemetria F01 (P1-01 / G1-C5):**
+   - `F05-09` captura todas as 53 colunas das 5 tabelas nas 4 fronteiras.
+   - `F05-10` valida integralmente o estado operacional inicial (`estado='pendente'`, `tentativas=0`, `erro=NULL`, `projected_at_utc=NULL`, timestamps UTC, vínculos com `decisoes` e `respostas`) e **todos os campos projetados do envelope F01** (`matches`: `match_uid`, `mandante`, `visitante`, `gols_mandante`, `gols_visitante`, `temporada_numero`, `competicao_codigo`, `rodada_fase`, `modo_resolucao`, `batch_uid`, `sequencia_no_batch`, `engine_commit`; `appearances`: `appearance_uid`, `carreira_id`, `condicao_escalacao`, `minuto_entrada`, `minuto_saida`, `minutos_jogados`, `estado_participacao`, `nota_atuacao`; `events`: correspondência 1:1 de `event_uid`, `tipo_evento`, `sequencia_partida`, `minuto_jogo`, `dados_evento_json` com `log` e `sound_events`, sem duplicações ou omissões).
 
 ---
 
@@ -69,11 +69,11 @@
 
 ## 4. Sequência operacional autorizável (somente em janela futura autorizada)
 
-Nenhuma das ações produtivas abaixo está autorizada na missão G1-C4:
+Nenhuma das ações produtivas abaixo está autorizada na missão G1-C5:
 
 1. Retenção da descoberta automática antes do merge.
 2. Confirmação de ausência de publicador concorrente (`account_mutex` livre e nenhum `journal.json` em andamento).
-3. Integração futuramente autorizada (PR/merge na `main` após aprovação da REAUD-002 e reauditoria independente da G1-C4).
+3. Integração futuramente autorizada (PR/merge na `main` após aprovação da REAUD-002 e reauditoria independente da G1-C5).
 4. Reconciliação dos pins do workflow (`workflow_sha256`) e do `LegacyFence` (`approved_active['.github/workflows/production-consolidated.yml']`).
 5. Validação da CI oficial completa e do artefato exato.
 6. Retenção dos dois bridges sem exceções.
