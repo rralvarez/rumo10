@@ -21,9 +21,9 @@ V8_BUILD = "baeec12bc0153980e4fdce31d897343ed753214d"
 V3_CONTRACT = "rumo10-development-v3"
 F05_CONTRACT = "rumo10-discipline-f05-v1"
 
-# Digests canônicos (LF) pinados no produtor confiável (P1-01 / P1-02 / G1-C4)
-TRUSTED_F05_SUPERVISOR_SHA256 = "adc7590178e768716d8da248d30eaf4d510a35fafb09476b118ea2cd3cf00fb5"
-TRUSTED_F05_WORKER_SHA256 = "ca3ad2a0aa0dabcdd0d43bdea96302dfce015ca82f139b4dad22432c4d5e7fa9"
+# Digests canônicos (LF) pinados no produtor confiável (P1-01 / P1-02 / G1-C5)
+TRUSTED_F05_SUPERVISOR_SHA256 = "15d095fa1d1a4fa5837974b441ef640b67aeb9d44755246f2db157bbd184cd14"
+TRUSTED_F05_WORKER_SHA256 = "99c60b35f0e4c7f93a21f6b36602998b33a48e03a77d5e243178f334ddfb901c"
 TRUSTED_F05_FIXTURES_SHA256 = "5ffa60edb82ed65fd527a9dd4d686f5a18605603fa7f8a254c0239d8849e11d7"
 TRUSTED_F05_AUX_MANIFEST_SHA256 = "b68cf021911fa2e732511534c8f868fe6a93a714d2a89669c47d35f722839abd"
 EXPECTED_F05_CHECKS_TOTAL = 13
@@ -167,7 +167,7 @@ foreach (['007-recalibracao-ofensiva.sql','008-penalties-balance.sql','009-f01-c
 
 
 def create_least_privilege_worker_db_user(php_bin: str, admin_env: dict, db_name: str) -> tuple[str, str, str]:
-    """A2 / Unidade B / §5: Cria credencial MySQL efêmera de privilégio mínimo compatível com loopback e bridge Docker."""
+    """Unidade B / §5: Cria credencial MySQL efêmera com delimitação literal do schema (escaping de _ / % quando partial_revokes=OFF)."""
     worker_user = f"f05_w_{secrets.token_hex(4)}"
     worker_pass = secrets.token_hex(16)
     worker_host = admin_env.get("DB_WORKER_HOST", "%") or "%"
@@ -177,9 +177,12 @@ $user = getenv('DB_USERNAME'); $pass = getenv('DB_PASSWORD');
 $db = $argv[1]; $wUser = $argv[2]; $wPass = $argv[3]; $wHost = $argv[4];
 $dsn = ($sock !== '') ? "mysql:unix_socket={$sock};charset=utf8mb4" : "mysql:host={$host};port={$port};charset=utf8mb4";
 $pdo = new PDO($dsn, $user, $pass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$prRaw = $pdo->query('SELECT @@partial_revokes')->fetchColumn();
+$partialRevokes = ((int)$prRaw === 1 || strtoupper((string)$prRaw) === 'ON');
+$grantDb = $partialRevokes ? $db : str_replace(['\\', '_', '%'], ['\\\\', '\\_', '\\%'], $db);
 $pdo->exec("DROP USER IF EXISTS '{$wUser}'@'{$wHost}'");
 $pdo->exec("CREATE USER '{$wUser}'@'{$wHost}' IDENTIFIED BY '{$wPass}'");
-$pdo->exec("GRANT SELECT, INSERT, UPDATE, DELETE ON `{$db}`.* TO '{$wUser}'@'{$wHost}'");
+$pdo->exec("GRANT SELECT, INSERT, UPDATE, DELETE ON `{$grantDb}`.* TO '{$wUser}'@'{$wHost}'");
 $pdo->exec("FLUSH PRIVILEGES");
 """
     proc = subprocess.run([php_bin, "-r", code, db_name, worker_user, worker_pass, worker_host], env=admin_env, capture_output=True, text=True)
@@ -309,11 +312,23 @@ def verify_f05_payload(
                 and int(report.get("checks_total", 0)) == EXPECTED_F05_CHECKS_TOTAL
             )
 
+            inv_q = mysql_iso.get("inventory_queries_verified") if isinstance(mysql_iso, dict) else None
+            required_inv_keys = (
+                "mysql.user", "mysql.db", "mysql.global_grants", "mysql.role_edges",
+                "mysql.tables_priv", "mysql.columns_priv", "mysql.procs_priv", "partial_revokes",
+            )
+            inv_queries_ok = (
+                isinstance(inv_q, dict)
+                and all(k in inv_q and isinstance(inv_q[k], int) and inv_q[k] >= 0 for k in required_inv_keys)
+            )
             mysql_iso_ok = (
                 isinstance(mysql_iso, dict)
                 and mysql_iso.get("isolation_nonce") == isolation_nonce
+                and mysql_iso.get("inventory_complete") is True
+                and inv_queries_ok
                 and mysql_iso.get("dml_connection_ok") is True
                 and mysql_iso.get("worker_grants_allowlist_ok") is True
+                and mysql_iso.get("worker_schema_literal_ok") is True
                 and mysql_iso.get("worker_db_catalog_allowlist_ok") is True
                 and mysql_iso.get("worker_global_privs_absent") is True
                 and mysql_iso.get("worker_dynamic_privs_absent") is True
@@ -367,8 +382,12 @@ def verify_f05_payload(
                 "isolation_nonce": isolation_nonce,
                 "os_isolation": os_iso,
                 "mysql_isolation": {
+                    "inventory_complete": mysql_iso["inventory_complete"],
+                    "partial_revokes": mysql_iso["partial_revokes"],
+                    "inventory_queries_verified": mysql_iso["inventory_queries_verified"],
                     "dml_connection_ok": mysql_iso["dml_connection_ok"],
                     "worker_grants_allowlist_ok": mysql_iso["worker_grants_allowlist_ok"],
+                    "worker_schema_literal_ok": mysql_iso["worker_schema_literal_ok"],
                     "worker_db_catalog_allowlist_ok": mysql_iso["worker_db_catalog_allowlist_ok"],
                     "worker_global_privs_absent": mysql_iso["worker_global_privs_absent"],
                     "worker_dynamic_privs_absent": mysql_iso["worker_dynamic_privs_absent"],

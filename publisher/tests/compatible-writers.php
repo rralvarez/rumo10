@@ -192,9 +192,12 @@ $f05AuxManifest = __DIR__ . '/f05-aux-manifest.json';
 $f05WorkerDbUser = 'f05_ci_' . bin2hex(random_bytes(4));
 $f05WorkerDbPass = bin2hex(random_bytes(16));
 $f05WorkerDbHost = getenv('DB_WORKER_HOST') ?: '%';
+$f05PartialRevokesRaw = $db->query('SELECT @@partial_revokes')->fetchColumn();
+$f05PartialRevokes = ((int)$f05PartialRevokesRaw === 1 || strtoupper((string)$f05PartialRevokesRaw) === 'ON');
+$f05GrantDb = $f05PartialRevokes ? 'rumo_compatible_synthetic' : str_replace(['\\', '_', '%'], ['\\\\', '\\_', '\\%'], 'rumo_compatible_synthetic');
 $db->exec("DROP USER IF EXISTS '{$f05WorkerDbUser}'@'{$f05WorkerDbHost}'");
 $db->exec("CREATE USER '{$f05WorkerDbUser}'@'{$f05WorkerDbHost}' IDENTIFIED BY '{$f05WorkerDbPass}'");
-$db->exec("GRANT SELECT, INSERT, UPDATE, DELETE ON `rumo_compatible_synthetic`.* TO '{$f05WorkerDbUser}'@'{$f05WorkerDbHost}'");
+$db->exec("GRANT SELECT, INSERT, UPDATE, DELETE ON `{$f05GrantDb}`.* TO '{$f05WorkerDbUser}'@'{$f05WorkerDbHost}'");
 $db->exec('FLUSH PRIVILEGES');
 try {
     [$f05Code, $f05Result] = runFixtureProcess(
@@ -221,6 +224,8 @@ ck(
     && ($f05Result['contract'] ?? '') === 'rumo10-discipline-f05-v1'
     && ($f05Result['mysql_verified'] ?? false) === true
     && ($f05Result['initial_state_validation']['ok'] ?? false) === true
+    && ($f05Result['mysql_isolation']['inventory_complete'] ?? false) === true
+    && ($f05Result['mysql_isolation']['worker_schema_literal_ok'] ?? false) === true
     && ($f05Result['mysql_isolation']['worker_grants_allowlist_ok'] ?? false) === true
     && (int)($f05Result['snapshot_boundaries']['total_columns_audited'] ?? 0) === 53
     && (int)($f05Result['checks_passed'] ?? 0) === 13

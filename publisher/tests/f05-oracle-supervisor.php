@@ -241,29 +241,75 @@ function isValidEngineCommit(mixed $v): bool {
     return is_string($v) && preg_match('/^([0-9a-f]{40}|desconhecido)$/', $v) === 1;
 }
 
+function inferExpectedF01EventType(string $text): string {
+    $t = mb_strtolower($text);
+    if (str_contains($t, 'gol')) return 'gol';
+    if (str_contains($t, 'pênalti') || str_contains($t, 'penalti')) return 'penalti';
+    if (str_contains($t, 'cartão') || str_contains($t, 'cartao')) return 'cartao';
+    if (str_contains($t, 'falta')) return 'falta';
+    if (str_contains($t, 'finalização') || str_contains($t, 'chute')) return 'finalizacao';
+    if (str_contains($t, 'passe')) return 'passe';
+    if (str_contains($t, 'desarme')) return 'desarme';
+    return 'lance';
+}
+
+function escapeMysqlGrantSchema(string $dbName, bool $partialRevokes): string {
+    return $partialRevokes
+        ? $dbName
+        : str_replace(['\\', '_', '%'], ['\\\\', '\\_', '\\%'], $dbName);
+}
+
+/**
+ * Inventário administrativo MySQL estritamente fail-closed (Unidades B e C / P1-02 / C5).
+ * NUNCA engole exceções ou erros 1142; exige sucesso e estrutura válida em todas as tabelas de catálogo.
+ */
 function auditMysqlAccountInventory(PDO $supPdo, string $workerDbUser, string $dbName): array {
     $systemUsers = ['mysql.infoschema', 'mysql.session', 'mysql.sys'];
-    $userRows = $supPdo->query('SELECT * FROM mysql.user ORDER BY User, Host')->fetchAll(PDO::FETCH_ASSOC);
-    $dbRows = $supPdo->query('SELECT * FROM mysql.db ORDER BY User, Host, Db')->fetchAll(PDO::FETCH_ASSOC);
-    $globalGrantRows = [];
-    try {
-        $globalGrantRows = $supPdo->query('SELECT USER, HOST, PRIV, WITH_GRANT_OPTION FROM mysql.global_grants ORDER BY USER, HOST, PRIV')->fetchAll(PDO::FETCH_ASSOC);
-    } catch (Throwable) {
-        // MySQL 8.0 sempre possui mysql.global_grants
+
+    $prRaw = $supPdo->query('SELECT @@partial_revokes')->fetchColumn();
+    if ($prRaw === false || $prRaw === null) {
+        throw new RuntimeException('Falha ao consultar @@partial_revokes no inventário MySQL (fail-closed)');
     }
-    $roleEdgeRows = [];
-    try {
-        $roleEdgeRows = $supPdo->query('SELECT FROM_USER, FROM_HOST, TO_USER, TO_HOST, WITH_ADMIN_OPTION FROM mysql.role_edges ORDER BY TO_USER, TO_HOST, FROM_USER')->fetchAll(PDO::FETCH_ASSOC);
-    } catch (Throwable) {
+    $partialRevokes = ((int)$prRaw === 1 || strtoupper((string)$prRaw) === 'ON');
+
+    $userStmt = $supPdo->query('SELECT * FROM mysql.user ORDER BY User, Host');
+    $userRows = $userStmt->fetchAll(PDO::FETCH_ASSOC);
+    if ($userRows === []) {
+        throw new RuntimeException('Inventário mysql.user retornou conjunto vazio inesperado (fail-closed)');
+    }
+    if (!array_key_exists('User', $userRows[0]) || !array_key_exists('Host', $userRows[0])) {
+        throw new RuntimeException('Estrutura inesperada em mysql.user (fail-closed)');
+    }
+
+    $dbStmt = $supPdo->query('SELECT * FROM mysql.db ORDER BY User, Host, Db');
+    $dbRows = $dbStmt->fetchAll(PDO::FETCH_ASSOC);
+
+    // Unidade C: consultas obrigatórias SEM catch silencioso — qualquer erro (ex.: 1142) aborta fail-closed!
+    $globalGrantStmt = $supPdo->query('SELECT USER, HOST, PRIV, WITH_GRANT_OPTION FROM mysql.global_grants ORDER BY USER, HOST, PRIV');
+    $globalGrantRows = $globalGrantStmt->fetchAll(PDO::FETCH_ASSOC);
+    if ($globalGrantRows !== [] && (!array_key_exists('USER', $globalGrantRows[0]) || !array_key_exists('PRIV', $globalGrantRows[0]))) {
+        throw new RuntimeException('Estrutura inesperada em mysql.global_grants (fail-closed)');
+    }
+
+    $roleEdgeStmt = $supPdo->query('SELECT FROM_USER, FROM_HOST, TO_USER, TO_HOST, WITH_ADMIN_OPTION FROM mysql.role_edges ORDER BY TO_USER, TO_HOST, FROM_USER');
+    $roleEdgeRows = $roleEdgeStmt->fetchAll(PDO::FETCH_ASSOC);
+    if ($roleEdgeRows !== [] && (!array_key_exists('FROM_USER', $roleEdgeRows[0]) || !array_key_exists('TO_USER', $roleEdgeRows[0]))) {
+        throw new RuntimeException('Estrutura inesperada em mysql.role_edges (fail-closed)');
     }
 
     $tblPrivStmt = $supPdo->prepare('SELECT COUNT(*) FROM mysql.tables_priv WHERE User = ?');
     $tblPrivStmt->execute([$workerDbUser]);
+    $tblPrivCount = $tblPrivStmt->fetchColumn();
     $colPrivStmt = $supPdo->prepare('SELECT COUNT(*) FROM mysql.columns_priv WHERE User = ?');
     $colPrivStmt->execute([$workerDbUser]);
+    $colPrivCount = $colPrivStmt->fetchColumn();
     $procPrivStmt = $supPdo->prepare('SELECT COUNT(*) FROM mysql.procs_priv WHERE User = ?');
     $procPrivStmt->execute([$workerDbUser]);
-    $workerExtraObjectPrivs = (int)$tblPrivStmt->fetchColumn() + (int)$colPrivStmt->fetchColumn() + (int)$procPrivStmt->fetchColumn();
+    $procPrivCount = $procPrivStmt->fetchColumn();
+    if ($tblPrivCount === false || $colPrivCount === false || $procPrivCount === false) {
+        throw new RuntimeException('Falha ao consultar privilégios de objeto do worker no catálogo MySQL (fail-closed)');
+    }
+    $workerExtraObjectPrivs = (int)$tblPrivCount + (int)$colPrivCount + (int)$procPrivCount;
 
     $sanitizedAccounts = [];
     $nonLocalhostAdminAccounts = [];
@@ -358,12 +404,26 @@ function auditMysqlAccountInventory(PDO $supPdo, string $workerDbUser, string $d
         ];
     }
 
+    // Unidade B: delimitação literal exata no catálogo mysql.db (exige \_ / \% escapados quando partial_revokes=OFF)
     $expectedDmlCols = ['Delete_priv', 'Insert_priv', 'Select_priv', 'Update_priv'];
-    $workerDbCatalogOk = (count($workerDbGrants) === 1)
-        && (str_replace('\_', '_', $workerDbGrants[0]['db']) === $dbName)
-        && ($workerDbGrants[0]['privs'] === $expectedDmlCols);
+    $expectedCatalogDb = escapeMysqlGrantSchema($dbName, $partialRevokes);
+    $workerSchemaLiteralOk = (count($workerDbGrants) === 1) && ($workerDbGrants[0]['db'] === $expectedCatalogDb);
+    $workerDbCatalogOk = $workerSchemaLiteralOk && ($workerDbGrants[0]['privs'] === $expectedDmlCols);
 
     return [
+        'inventory_complete' => true,
+        'partial_revokes' => $partialRevokes,
+        'expected_catalog_db' => $expectedCatalogDb,
+        'inventory_queries_verified' => [
+            'mysql.user' => count($userRows),
+            'mysql.db' => count($dbRows),
+            'mysql.global_grants' => count($globalGrantRows),
+            'mysql.role_edges' => count($roleEdgeRows),
+            'mysql.tables_priv' => (int)$tblPrivCount,
+            'mysql.columns_priv' => (int)$colPrivCount,
+            'mysql.procs_priv' => (int)$procPrivCount,
+            'partial_revokes' => $partialRevokes ? 1 : 0,
+        ],
         'account_inventory' => $sanitizedAccounts,
         'non_localhost_admin_accounts' => $nonLocalhostAdminAccounts,
         'non_localhost_admin_accounts_absent' => ($nonLocalhostAdminAccounts === []),
@@ -372,6 +432,7 @@ function auditMysqlAccountInventory(PDO $supPdo, string $workerDbUser, string $d
         'worker_roles_absent' => ($workerRoles === []),
         'worker_grant_option_absent' => (!$workerGrantOptionFound),
         'worker_extra_object_privs_absent' => ($workerExtraObjectPrivs === 0),
+        'worker_schema_literal_ok' => $workerSchemaLiteralOk,
         'worker_db_catalog_allowlist_ok' => $workerDbCatalogOk,
     ];
 }
@@ -747,9 +808,14 @@ try {
 
         $mysqlIsolationInfo = [
             'isolation_nonce' => $isolationNonce,
+            'inventory_complete' => ($inventory['inventory_complete'] ?? false) === true,
+            'partial_revokes' => ($inventory['partial_revokes'] ?? false) === true,
+            'expected_catalog_db' => $inventory['expected_catalog_db'] ?? null,
+            'inventory_queries_verified' => $inventory['inventory_queries_verified'] ?? [],
             'dml_connection_ok' => ($probe['dml_connection_ok'] ?? false) === true,
             'worker_grants_allowlist_ok' => ($probe['worker_grants_allowlist_ok'] ?? false) === true,
             'worker_grants_violations' => is_array($probe['worker_grants_violations'] ?? null) ? $probe['worker_grants_violations'] : [],
+            'worker_schema_literal_ok' => ($inventory['worker_schema_literal_ok'] ?? false) === true,
             'worker_db_catalog_allowlist_ok' => $inventory['worker_db_catalog_allowlist_ok'],
             'worker_global_privs_absent' => $inventory['worker_global_privs_absent'],
             'worker_dynamic_privs_absent' => $inventory['worker_dynamic_privs_absent'],
@@ -772,8 +838,10 @@ try {
 
         $f13Ok = ($probe['isolation_nonce'] ?? '') === $isolationNonce
             && ($probe['has_tokens'] ?? true) === false
+            && $mysqlIsolationInfo['inventory_complete']
             && $mysqlIsolationInfo['dml_connection_ok']
             && $mysqlIsolationInfo['worker_grants_allowlist_ok']
+            && $mysqlIsolationInfo['worker_schema_literal_ok']
             && $mysqlIsolationInfo['worker_db_catalog_allowlist_ok']
             && $mysqlIsolationInfo['worker_global_privs_absent']
             && $mysqlIsolationInfo['worker_dynamic_privs_absent']
@@ -1157,40 +1225,171 @@ try {
                     $rowViolations[] = 'payload_engine_commit_mismatch';
                 }
                 $matches = $payload['matches'] ?? null;
-                if (!is_array($matches) || count($matches) < 1) {
-                    $rowViolations[] = 'payload_matches_empty';
+                if (!is_array($matches) || count($matches) !== 1) {
+                    $rowViolations[] = 'payload_matches_count_invalid';
                 } else {
-                    $countedEvents = 0;
-                    foreach ($matches as $mItem) {
-                        if (!is_array($mItem) || !isUuidV4($mItem['match_uid'] ?? null) || ($mItem['engine_commit'] ?? null) !== ($oRow['engine_commit'] ?? null)) {
-                            $rowViolations[] = 'payload_match_provenance_invalid';
-                            break;
+                    $mItem = $matches[0] ?? null;
+                    if (!is_array($mItem)) {
+                        $rowViolations[] = 'payload_match_not_array';
+                    } else {
+                        // 4.1 Partida: validação integral contra estado canônico (rumo10_universos + rumo10_carreiras + resposta + invariantes)
+                        $expMatchUid = (string)($uniMatch['canonical_match_uid'] ?? '');
+                        $expHome = (string)($uniMatch['home'] ?? '');
+                        $expAway = (string)($uniMatch['away'] ?? '');
+                        $expHg = (isset($uniMatch['hg']) && $uniMatch['hg'] !== null) ? (int)$uniMatch['hg'] : null;
+                        $expAg = (isset($uniMatch['ag']) && $uniMatch['ag'] !== null) ? (int)$uniMatch['ag'] : null;
+                        $expSeason = (int)($carRow['temporada'] ?? -1);
+                        $expRound = (isset($uniMatch['round']) && $uniMatch['round'] !== '' && $uniMatch['round'] !== null) ? (string)$uniMatch['round'] : null;
+
+                        if (!isUuidV4($mItem['match_uid'] ?? null) || ($mItem['match_uid'] ?? '') !== $expMatchUid || ($lastRespMatch['canonical_match_uid'] ?? '') !== $expMatchUid) {
+                            $rowViolations[] = 'match_uid_mismatch';
                         }
-                        foreach (($mItem['appearances'] ?? []) as $appItem) {
-                            if (!is_array($appItem) || !isUuidV4($appItem['appearance_uid'] ?? null)) {
-                                $rowViolations[] = 'payload_appearance_uid_invalid';
-                                break 2;
+                        if (($mItem['mandante'] ?? '') !== $expHome || ($mItem['visitante'] ?? '') !== $expAway || ($expHome !== 'São Caetano-SP' && $expAway !== 'São Caetano-SP')) {
+                            $rowViolations[] = 'match_teams_mismatch';
+                        }
+                        $payHg = array_key_exists('gols_mandante', $mItem) ? $mItem['gols_mandante'] : '__MISSING__';
+                        $payAg = array_key_exists('gols_visitante', $mItem) ? $mItem['gols_visitante'] : '__MISSING__';
+                        if ($payHg !== $expHg || $payAg !== $expAg
+                            || (isset($lastRespMatch['hg']) ? (int)$lastRespMatch['hg'] : null) !== $expHg
+                            || (isset($lastRespMatch['ag']) ? (int)$lastRespMatch['ag'] : null) !== $expAg
+                            || (is_int($payHg) && ($payHg < 0 || $payHg > 30))
+                            || (is_int($payAg) && ($payAg < 0 || $payAg > 30))
+                        ) {
+                            $rowViolations[] = 'match_score_mismatch';
+                        }
+                        if ((int)($mItem['temporada_numero'] ?? -1) !== $expSeason || (int)($uni['season'] ?? -2) !== $expSeason) {
+                            $rowViolations[] = 'match_season_mismatch';
+                        }
+                        if (!is_string($mItem['competicao_codigo'] ?? null) || trim((string)$mItem['competicao_codigo']) === '') {
+                            $rowViolations[] = 'match_competition_invalid';
+                        }
+                        $payRound = array_key_exists('rodada_fase', $mItem) ? $mItem['rodada_fase'] : '__MISSING__';
+                        if ($payRound !== $expRound) {
+                            $rowViolations[] = 'match_round_mismatch';
+                        }
+                        if (($mItem['modo_resolucao'] ?? '') !== 'normal') {
+                            $rowViolations[] = 'match_resolution_mode_mismatch';
+                        }
+                        if (($mItem['batch_uid'] ?? null) !== null || ($mItem['sequencia_no_batch'] ?? null) !== null) {
+                            $rowViolations[] = 'match_batch_fields_unexpected_in_normal_mode';
+                        }
+                        if (($mItem['engine_commit'] ?? null) !== ($oRow['engine_commit'] ?? null)) {
+                            $rowViolations[] = 'match_engine_commit_mismatch';
+                        }
+
+                        // 4.2 Aparição: validação integral contra estado esportivo e disciplinar canônico
+                        $apps = $mItem['appearances'] ?? null;
+                        if (!is_array($apps) || count($apps) !== 1 || !is_array($apps[0] ?? null)) {
+                            $rowViolations[] = 'appearances_count_invalid';
+                        } else {
+                            $app = $apps[0];
+                            $uniStats = is_array($uniMatch['stats'] ?? null) ? $uniMatch['stats'] : [];
+                            $expAppUid = (string)($uniMatch['canonical_appearance_uid'] ?? '');
+                            $expLineup = !empty($uniMatch['lineup']) ? (string)$uniMatch['lineup'] : null;
+                            $expEntry = (isset($uniMatch['entry']) && $uniMatch['entry'] !== null) ? (int)$uniMatch['entry'] : null;
+                            $expExit = (isset($uniMatch['exit']) && $uniMatch['exit'] !== null) ? (int)$uniMatch['exit'] : null;
+                            $expMinutes = (array_key_exists('minutes', $uniStats) && $uniStats['minutes'] !== null) ? (int)$uniStats['minutes'] : null;
+                            $expPartState = (string)($uniMatch['participation_state'] ?? '');
+                            $expRating = (array_key_exists('rating', $uniStats) && $uniStats['rating'] !== null) ? (float)$uniStats['rating'] : null;
+
+                            if (!isUuidV4($app['appearance_uid'] ?? null) || ($app['appearance_uid'] ?? '') !== $expAppUid || ($lastRespMatch['canonical_appearance_uid'] ?? '') !== $expAppUid) {
+                                $rowViolations[] = 'appearance_uid_mismatch';
                             }
-                            $evs = is_array($appItem['events'] ?? null) ? $appItem['events'] : [];
-                            $countedEvents += count($evs);
+                            if ((int)($app['carreira_id'] ?? 0) !== $careerId) {
+                                $rowViolations[] = 'appearance_career_id_mismatch';
+                            }
+                            $payLineup = array_key_exists('condicao_escalacao', $app) ? $app['condicao_escalacao'] : '__MISSING__';
+                            if ($payLineup !== $expLineup) {
+                                $rowViolations[] = 'appearance_lineup_mismatch';
+                            }
+                            $payEntry = array_key_exists('minuto_entrada', $app) ? $app['minuto_entrada'] : '__MISSING__';
+                            $payExit = array_key_exists('minuto_saida', $app) ? $app['minuto_saida'] : '__MISSING__';
+                            $payMinutes = array_key_exists('minutos_jogados', $app) ? $app['minutos_jogados'] : '__MISSING__';
+                            if ($payEntry !== $expEntry || $payExit !== $expExit || $payExit !== $redMinDb || $payMinutes !== $expMinutes) {
+                                $rowViolations[] = 'appearance_minutes_mismatch';
+                            }
+                            if (($app['estado_participacao'] ?? '') !== $expPartState || ($app['estado_participacao'] ?? '') !== 'SENT_OFF') {
+                                $rowViolations[] = 'appearance_participation_state_mismatch';
+                            }
+                            $payRating = array_key_exists('nota_atuacao', $app) ? $app['nota_atuacao'] : '__MISSING__';
+                            $ratingOk = ($expRating === null)
+                                ? ($payRating === null)
+                                : (is_numeric($payRating) && abs((float)$payRating - $expRating) < 1e-6);
+                            if (!$ratingOk) {
+                                $rowViolations[] = 'appearance_rating_mismatch';
+                            }
+
+                            // 4.3 Eventos: correspondência 1:1 integral com log + sound_events do estado canônico
+                            $events = $app['events'] ?? null;
+                            $uniLog = is_array($uniMatch['log'] ?? null) ? array_values($uniMatch['log']) : [];
+                            $uniSound = is_array($uniMatch['sound_events'] ?? null) ? array_values($uniMatch['sound_events']) : [];
+                            $expectedTotalEvents = count($uniLog) + count($uniSound);
+
+                            if (!is_array($events) || count($events) !== $expectedTotalEvents || $expectedTotalEvents < 1) {
+                                $rowViolations[] = "events_count_mismatch(got=" . (is_array($events) ? count($events) : -1) . ",exp={$expectedTotalEvents})";
+                            } else {
+                                $seenEventUids = [];
+                                $logCount = count($uniLog);
+                                foreach ($events as $ei => $ev) {
+                                    if (!is_array($ev)) {
+                                        $rowViolations[] = "event_{$ei}_not_array";
+                                        break;
+                                    }
+                                    $evUid = $ev['event_uid'] ?? null;
+                                    if (!isUuidV4($evUid)) {
+                                        $rowViolations[] = "event_{$ei}_uid_invalid";
+                                        break;
+                                    }
+                                    if (isset($seenEventUids[$evUid])) {
+                                        $rowViolations[] = "event_{$ei}_uid_duplicate";
+                                        break;
+                                    }
+                                    $seenEventUids[$evUid] = true;
+
+                                    if (($ev['sequencia_partida'] ?? -1) !== ($ei + 1)) {
+                                        $rowViolations[] = "event_{$ei}_sequence_mismatch";
+                                        break;
+                                    }
+
+                                    if ($ei < $logCount) {
+                                        $src = $uniLog[$ei];
+                                        $expEvUid = (string)($src['canonical_event_uid'] ?? '');
+                                        $expEvMin = (isset($src['minute']) && $src['minute'] !== null) ? (int)$src['minute'] : null;
+                                        $expEvType = inferExpectedF01EventType((string)($src['text'] ?? ''));
+                                    } else {
+                                        $src = $uniSound[$ei - $logCount];
+                                        $expEvUid = (string)($src['canonical_event_uid'] ?? '');
+                                        $expEvMin = (isset($src['minute']) && $src['minute'] !== null) ? (int)$src['minute'] : null;
+                                        $expEvType = 'audio_' . strtolower((string)($src['type'] ?? 'efeito'));
+                                    }
+
+                                    if ($evUid !== $expEvUid) {
+                                        $rowViolations[] = "event_{$ei}_canonical_uid_mismatch";
+                                        break;
+                                    }
+                                    if (($ev['tipo_evento'] ?? '') !== $expEvType) {
+                                        $rowViolations[] = "event_{$ei}_type_mismatch";
+                                        break;
+                                    }
+                                    $payEvMin = array_key_exists('minuto_jogo', $ev) ? $ev['minuto_jogo'] : '__MISSING__';
+                                    if ($payEvMin !== $expEvMin) {
+                                        $rowViolations[] = "event_{$ei}_minute_mismatch";
+                                        break;
+                                    }
+                                    if (($ev['dados_evento_json'] ?? null) !== $src) {
+                                        $rowViolations[] = "event_{$ei}_content_mismatch";
+                                        break;
+                                    }
+                                }
+                            }
+
+                            $colTotalEvents = (int)($oRow['total_eventos'] ?? -1);
+                            $payTotalEvents = (int)($payload['total_eventos'] ?? -2);
+                            $countedEvents = is_array($events) ? count($events) : -3;
+                            if ($colTotalEvents < 1 || $colTotalEvents !== $payTotalEvents || $colTotalEvents !== $countedEvents || $colTotalEvents !== $expectedTotalEvents) {
+                                $rowViolations[] = "total_eventos_mismatch(col={$colTotalEvents},pay={$payTotalEvents},counted={$countedEvents},exp={$expectedTotalEvents})";
+                            }
                         }
-                    }
-                    $colTotalEvents = (int)($oRow['total_eventos'] ?? -1);
-                    $payTotalEvents = (int)($payload['total_eventos'] ?? -2);
-                    if ($colTotalEvents < 1 || $colTotalEvents !== $payTotalEvents || $colTotalEvents !== $countedEvents) {
-                        $rowViolations[] = "total_eventos_mismatch(col={$colTotalEvents},pay={$payTotalEvents},counted={$countedEvents})";
-                    }
-                    $firstMatch = $matches[0] ?? null;
-                    $firstApp = (is_array($firstMatch['appearances'] ?? null) ? ($firstMatch['appearances'][0] ?? null) : null);
-                    if (!is_array($firstMatch)
-                        || ($firstMatch['mandante'] ?? '') !== ($uniMatch['home'] ?? '')
-                        || ($firstMatch['visitante'] ?? '') !== ($uniMatch['away'] ?? '')
-                        || !is_array($firstApp)
-                        || (int)($firstApp['carreira_id'] ?? 0) !== $careerId
-                        || ($firstApp['estado_participacao'] ?? '') !== 'SENT_OFF'
-                        || (int)($firstApp['minuto_saida'] ?? -1) !== $redMinDb
-                    ) {
-                        $rowViolations[] = 'payload_match_or_appearance_semantic_mismatch';
                     }
                 }
             }

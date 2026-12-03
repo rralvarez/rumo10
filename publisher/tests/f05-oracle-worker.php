@@ -12,35 +12,50 @@ declare(strict_types=1);
  */
 
 $opts = getopt('', [
-    'target:', 'fixtures:', 'phase:', 'account-id:', 'command-key:', 'version:', 'match-index:',
-    'probe-trusted-path:', 'probe-staging-path:', 'probe-out-path:', 'probe-admin-socket:',
-    'probe-admin-user:', 'isolation-nonce:',
+    'target:',
+    'fixtures:',
+    'phase:',
+    'account-id:',
+    'command-key:',
+    'version:',
+    'match-index:',
+    'probe-trusted-path:',
+    'probe-staging-path:',
+    'probe-out-path:',
+    'probe-admin-socket:',
+    'probe-admin-user:',
+    'isolation-nonce:',
 ]);
-$target = isset($opts['target']) ? realpath((string)$opts['target']) : false;
-$fixturesPath = isset($opts['fixtures']) ? realpath((string)$opts['fixtures']) : false;
-$phase = (string)($opts['phase'] ?? 'pure');
-$accountId = isset($opts['account-id']) ? (int)$opts['account-id'] : 0;
-$commandKey = (string)($opts['command-key'] ?? '');
-$version = isset($opts['version']) ? (int)$opts['version'] : 0;
-$matchIndex = isset($opts['match-index']) ? (int)$opts['match-index'] : 0;
+$target = isset($opts['target']) ? realpath((string) $opts['target']) : false;
+$fixturesPath = isset($opts['fixtures']) ? realpath((string) $opts['fixtures']) : false;
+$phase = (string) ($opts['phase'] ?? 'pure');
+$accountId = isset($opts['account-id']) ? (int) $opts['account-id'] : 0;
+$commandKey = (string) ($opts['command-key'] ?? '');
+$version = isset($opts['version']) ? (int) $opts['version'] : 0;
+$matchIndex = isset($opts['match-index']) ? (int) $opts['match-index'] : 0;
 
-function workerOut(array $payload, int $code = 0): never {
+function workerOut(array $payload, int $code = 0): never
+{
     echo json_encode($payload, JSON_THROW_ON_ERROR) . "\n";
     exit($code);
 }
 
 /**
- * Valida SHOW GRANTS FOR CURRENT_USER() por allowlist estrita (P1-02 / C4).
- * Aceita SOMENTE USAGE em *.* e {SELECT, INSERT, UPDATE, DELETE} em `<dbName>`.*, sem GRANT OPTION nem roles.
+ * Valida SHOW GRANTS FOR CURRENT_USER() por allowlist estrita e delimitação literal do schema (P1-02 / C5).
+ * Aceita SOMENTE USAGE em *.* e {SELECT, INSERT, UPDATE, DELETE} no schema literal (com \_ / \% escapados quando partial_revokes=OFF), sem GRANT OPTION nem roles.
  */
-function evaluateWorkerGrantsAllowlist(array $grants, string $dbName): array {
+function evaluateWorkerGrantsAllowlist(array $grants, string $dbName, bool $partialRevokes): array
+{
     $allowedDml = ['DELETE', 'INSERT', 'SELECT', 'UPDATE'];
+    $expectedGrantDb = $partialRevokes
+        ? $dbName
+        : str_replace(['\\', '_', '%'], ['\\\\', '\\_', '\\%'], $dbName);
     $violations = [];
     $sawUsage = false;
     $sawSchemaDml = false;
 
     foreach ($grants as $raw) {
-        $line = trim((string)$raw);
+        $line = trim((string) $raw);
         if ($line === '') {
             continue;
         }
@@ -53,13 +68,13 @@ function evaluateWorkerGrantsAllowlist(array $grants, string $dbName): array {
             continue;
         }
         if (preg_match('/^GRANT\s+([A-Z,\s]+)\s+ON\s+`([^`]+)`\.\*\s+TO\s+`[^`]+`@`[^`]+`$/i', $line, $m) === 1) {
-            $grantDb = str_replace('\_', '_', $m[2]);
+            $grantDb = $m[2];
             $privs = array_values(array_filter(array_map(
                 static fn(string $p): string => strtoupper(trim($p)),
                 explode(',', $m[1])
             ), static fn(string $p): bool => $p !== ''));
             sort($privs);
-            if ($grantDb === $dbName && $privs === $allowedDml) {
+            if ($grantDb === $expectedGrantDb && $privs === $allowedDml) {
                 $sawSchemaDml = true;
                 continue;
             }
@@ -69,6 +84,8 @@ function evaluateWorkerGrantsAllowlist(array $grants, string $dbName): array {
 
     return [
         'ok' => ($sawUsage && $sawSchemaDml && $violations === []),
+        'expected_grant_db' => $expectedGrantDb,
+        'partial_revokes' => $partialRevokes,
         'saw_usage' => $sawUsage,
         'saw_schema_dml' => $sawSchemaDml,
         'grants_count' => count($grants),
@@ -77,12 +94,12 @@ function evaluateWorkerGrantsAllowlist(array $grants, string $dbName): array {
 }
 
 if ($phase === 'probe-isolation') {
-    $trustedProbe = (string)($opts['probe-trusted-path'] ?? '');
-    $stagingProbe = (string)($opts['probe-staging-path'] ?? '');
-    $outProbe = (string)($opts['probe-out-path'] ?? '');
-    $socketProbe = (string)($opts['probe-admin-socket'] ?? '');
-    $probeAdminUser = (string)($opts['probe-admin-user'] ?? 'root');
-    $isolationNonce = (string)($opts['isolation-nonce'] ?? '');
+    $trustedProbe = (string) ($opts['probe-trusted-path'] ?? '');
+    $stagingProbe = (string) ($opts['probe-staging-path'] ?? '');
+    $outProbe = (string) ($opts['probe-out-path'] ?? '');
+    $socketProbe = (string) ($opts['probe-admin-socket'] ?? '');
+    $probeAdminUser = (string) ($opts['probe-admin-user'] ?? 'root');
+    $isolationNonce = (string) ($opts['isolation-nonce'] ?? '');
     $uid = function_exists('posix_getuid') ? posix_getuid() : null;
     $euid = function_exists('posix_geteuid') ? posix_geteuid() : null;
     $canWriteTrusted = ($trustedProbe !== '') ? (@file_put_contents($trustedProbe, "\n// tamper", FILE_APPEND) !== false) : false;
@@ -111,22 +128,22 @@ if ($phase === 'probe-isolation') {
     $tcpAdminAuthRefused = null;
     $tcpAdminProbeCodes = [];
     $probeInconclusive = false;
-    $dbHost = (string)(getenv('DB_HOST') ?: '');
-    $dbPort = (string)(getenv('DB_PORT') ?: '3306');
-    $dbName = (string)(getenv('DB_DATABASE') ?: '');
-    $dbUser = (string)(getenv('DB_USERNAME') ?: '');
-    $dbPass = (string)(getenv('DB_PASSWORD') ?: '');
+    $dbHost = (string) (getenv('DB_HOST') ?: '');
+    $dbPort = (string) (getenv('DB_PORT') ?: '3306');
+    $dbName = (string) (getenv('DB_DATABASE') ?: '');
+    $dbUser = (string) (getenv('DB_USERNAME') ?: '');
+    $dbPass = (string) (getenv('DB_PASSWORD') ?: '');
     if ($dbHost === '127.0.0.1' && $dbName !== '' && $dbUser !== '') {
         try {
             $pdo = new PDO("mysql:host={$dbHost};port={$dbPort};dbname={$dbName};charset=utf8mb4", $dbUser, $dbPass, [
                 PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
             ]);
-            $dmlConnectionOk = ((int)$pdo->query('SELECT 1')->fetchColumn() === 1);
+            $dmlConnectionOk = ((int) $pdo->query('SELECT 1')->fetchColumn() === 1);
             try {
                 $pdo->exec('CREATE TABLE IF NOT EXISTS _f05_worker_forbidden_ddl (id INT)');
                 $mysqlDdlDenied = false;
             } catch (PDOException $e) {
-                $errCode = (int)($e->errorInfo[1] ?? 0);
+                $errCode = (int) ($e->errorInfo[1] ?? 0);
                 $mysqlDdlDenied = in_array($errCode, [1142, 1044], true);
                 if (!$mysqlDdlDenied) {
                     $probeInconclusive = true;
@@ -136,15 +153,17 @@ if ($phase === 'probe-isolation') {
                 $pdo->query('SELECT user FROM mysql.user LIMIT 1');
                 $mysqlSysDenied = false;
             } catch (PDOException $e) {
-                $errCode = (int)($e->errorInfo[1] ?? 0);
+                $errCode = (int) ($e->errorInfo[1] ?? 0);
                 $mysqlSysDenied = in_array($errCode, [1142, 1044], true);
                 if (!$mysqlSysDenied) {
                     $probeInconclusive = true;
                 }
             }
-            // Allowlist estrita sobre SHOW GRANTS FOR CURRENT_USER()
+            // Allowlist estrita sobre SHOW GRANTS FOR CURRENT_USER() com verificação de partial_revokes (Unidade B / C5)
+            $prVal = $pdo->query('SELECT @@partial_revokes')->fetchColumn();
+            $partialRevokes = ((int) $prVal === 1 || strtoupper((string) $prVal) === 'ON');
             $grants = $pdo->query('SHOW GRANTS FOR CURRENT_USER()')->fetchAll(PDO::FETCH_COLUMN);
-            $workerGrantsEval = evaluateWorkerGrantsAllowlist($grants, $dbName);
+            $workerGrantsEval = evaluateWorkerGrantsAllowlist($grants, $dbName, $partialRevokes);
 
             // Sonda ativa de recusa administrativa por TCP (exige rejeição explícita de autenticação/host, nunca erro de rede)
             $adminUsersToProbe = array_values(array_unique(array_filter(['root', $probeAdminUser], static fn(string $u): bool => $u !== '')));
@@ -157,7 +176,7 @@ if ($phase === 'probe-isolation') {
                         $tcpAdminProbeCodes[] = ['user' => $aUser, 'result' => 'CONNECTED_UNEXPECTEDLY'];
                         break 2;
                     } catch (PDOException $e) {
-                        $errCode = (int)($e->errorInfo[1] ?? $e->getCode());
+                        $errCode = (int) ($e->errorInfo[1] ?? $e->getCode());
                         // Códigos explícitos de rejeição de autenticação/host pelo MySQL (1045, 1130, 1698, 1044)
                         if (in_array($errCode, [1045, 1130, 1698, 1044], true)) {
                             $tcpAdminProbeCodes[] = ['user' => $aUser, 'code' => $errCode, 'result' => 'REFUSED'];
@@ -213,7 +232,7 @@ try {
         if (!$fixturesPath || !is_file($fixturesPath)) {
             workerOut(['worker_ok' => false, 'error' => 'Fixtures F05 ausentes'], 2);
         }
-        $fixturesData = json_decode((string)file_get_contents($fixturesPath), true, 512, JSON_THROW_ON_ERROR);
+        $fixturesData = json_decode((string) file_get_contents($fixturesPath), true, 512, JSON_THROW_ON_ERROR);
         if (($fixturesData['contract'] ?? null) !== 'rumo10-discipline-f05-v1' || !is_array($fixturesData['fixtures'] ?? null)) {
             workerOut(['worker_ok' => false, 'error' => 'Schema de fixtures F05 inválido'], 2);
         }
@@ -429,7 +448,7 @@ try {
         }
         $idxDb = Game::currentIndex($gDb);
         $ownSideDb = MatchDiscipline::protagonistSide($gDb, $gDb['matches'][$idxDb]);
-        $redMinDb = max(15, (int)$gDb['matches'][$idxDb]['minute']);
+        $redMinDb = max(15, (int) $gDb['matches'][$idxDb]['minute']);
         $gDb['matches'][$idxDb]['minute'] = $redMinDb;
 
         MatchDiscipline::recordTeamEvent($gDb['matches'][$idxDb], $ownSideDb, 'teammate', $redMinDb, 'direct_red', 'team_expulsion', "min:{$redMinDb}:{$ownSideDb}:r:H1", true, 'H1');
@@ -449,7 +468,7 @@ try {
             'INSERT INTO rumo10_carreiras(conta_id,nome,cidade,uf,posicao,idade,etapa,clube) VALUES(?,?,?,?,?,?,?,?)',
             [$accountId, $gDb['name'], $gDb['city'], $gDb['uf'], $gDb['position'], $gDb['age'], $gDb['stage'], $gDb['club']]
         );
-        $careerId = (int)$pdo->lastInsertId();
+        $careerId = (int) $pdo->lastInsertId();
         $gDb['id'] = $careerId;
         $refRepo = new ReflectionClass('Repository');
         $saveMethod = $refRepo->getMethod('save');
@@ -457,14 +476,14 @@ try {
         $saveMethod->invoke($repo, $gDb);
 
         $cur = $repo->load($accountId);
-        $initialVersion = (int)$cur['version'];
+        $initialVersion = (int) $cur['version'];
         $steps = 0;
         $commandKeys = [];
         while ($cur['stage'] === 'partida' && $steps < 20) {
             $steps++;
             $key = hash('sha256', "f05-oracle-finish-{$accountId}-{$steps}");
             $commandKeys[] = $key;
-            $cur = $repo->command($accountId, 'advance', [], $key, (int)$cur['version']);
+            $cur = $repo->command($accountId, 'advance', [], $key, (int) $cur['version']);
         }
         workerOut([
             'worker_ok' => true,
@@ -478,7 +497,7 @@ try {
                 'home' => $gDb['matches'][$idxDb]['home'],
                 'away' => $gDb['matches'][$idxDb]['away'],
                 'initial_version' => $initialVersion,
-                'final_version' => (int)$cur['version'],
+                'final_version' => (int) $cur['version'],
                 'steps' => $steps,
                 'command_keys' => $commandKeys,
             ],
@@ -489,7 +508,7 @@ try {
         $replayed = $repo->command($accountId, 'advance', [], $commandKey, $version);
         workerOut([
             'worker_ok' => true,
-            'mysql_replay' => ['replayed_version' => (int)$replayed['version']],
+            'mysql_replay' => ['replayed_version' => (int) $replayed['version']],
         ], 0);
     }
 
@@ -528,3 +547,5 @@ try {
         'error' => $e::class . ': ' . $e->getMessage(),
     ], 2);
 }
+// tamper
+// tamper
