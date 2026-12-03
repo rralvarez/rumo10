@@ -212,27 +212,69 @@ function runWorkerPhase(array $phpCmd, array $sanitizedEnv, int $timeoutSec, str
 }
 
 /**
- * Captura snapshot completo e independente de todas as 5 tabelas relevantes no MySQL descartável (Unidade B).
- * Compara conteúdo integral, identidade dos registros e hashes canônicos — nunca apenas contagem de linhas.
+ * Schema canônico esperado das 5 tabelas auditadas (53 colunas no total — Unidade A / P1-01).
+ * Garante cobertura integral de identidades, valores nulos, timestamps e campos operacionais.
+ */
+function expectedAuditedSchema(): array {
+    return [
+        'rumo10_carreiras' => [
+            'id', 'conta_id', 'nome', 'cidade', 'uf', 'posicao', 'idade',
+            'temporada', 'rodada', 'etapa', 'clube', 'tier', 'handicap', 'versao', 'feedback_json',
+        ],
+        'rumo10_universos' => [
+            'carreira_id', 'estado_json', 'atualizado_em',
+        ],
+        'rumo10_decisoes' => [
+            'id', 'carreira_id', 'chave', 'comando', 'request_hash', 'versao_anterior',
+            'chance', 'sorteio', 'classe', 'regras', 'resultado_json', 'created_at',
+        ],
+        'rumo10_f01_outbox' => [
+            'id', 'carreira_id', 'command_uid', 'chave', 'engine_commit', 'total_eventos',
+            'payload_json', 'estado', 'tentativas', 'erro', 'received_at_utc', 'persisted_at_utc', 'projected_at_utc',
+        ],
+        'rumo10_f01_respostas' => [
+            'carreira_id', 'chave', 'command_uid', 'request_hash', 'versao_anterior',
+            'versao_resultante', 'contract_version', 'resposta_json', 'received_at_utc', 'persisted_at_utc',
+        ],
+    ];
+}
+
+/**
+ * Captura snapshot completo e independente de TODAS as 53 colunas das 5 tabelas no MySQL descartável (P1-01 / C3).
+ * Exige cobertura exata contra SHOW COLUMNS e ordenação determinística.
  */
 function captureFullDbSnapshot(PDO $pdo, int $careerId): array {
-    $qCar = $pdo->prepare('SELECT id, conta_id, nome, cidade, uf, posicao, idade, temporada, rodada, etapa, clube, tier, versao, feedback_json FROM rumo10_carreiras WHERE id = ?');
+    $expected = expectedAuditedSchema();
+    $coverage = [];
+    foreach ($expected as $tbl => $expCols) {
+        $actualCols = $pdo->query("SHOW COLUMNS FROM `{$tbl}`")->fetchAll(PDO::FETCH_COLUMN);
+        if ($actualCols !== $expCols) {
+            throw new RuntimeException(
+                "Schema coverage mismatch on {$tbl}: expected [" . implode(',', $expCols) . '], got [' . implode(',', $actualCols) . ']'
+            );
+        }
+        $coverage[$tbl] = count($actualCols);
+    }
+
+    $colSql = static fn(string $t): string => implode(', ', array_map(static fn(string $c): string => "`{$c}`", $expected[$t]));
+
+    $qCar = $pdo->prepare('SELECT ' . $colSql('rumo10_carreiras') . ' FROM rumo10_carreiras WHERE id = ? ORDER BY id ASC');
     $qCar->execute([$careerId]);
     $career = $qCar->fetch() ?: null;
 
-    $qUni = $pdo->prepare('SELECT carreira_id, estado_json FROM rumo10_universos WHERE carreira_id = ?');
+    $qUni = $pdo->prepare('SELECT ' . $colSql('rumo10_universos') . ' FROM rumo10_universos WHERE carreira_id = ? ORDER BY carreira_id ASC');
     $qUni->execute([$careerId]);
     $universe = $qUni->fetch() ?: null;
 
-    $qDec = $pdo->prepare('SELECT id, carreira_id, chave, comando, request_hash, versao_anterior, chance, sorteio, classe, regras, resultado_json FROM rumo10_decisoes WHERE carreira_id = ? ORDER BY id ASC');
+    $qDec = $pdo->prepare('SELECT ' . $colSql('rumo10_decisoes') . ' FROM rumo10_decisoes WHERE carreira_id = ? ORDER BY id ASC');
     $qDec->execute([$careerId]);
     $decisoes = $qDec->fetchAll();
 
-    $qOut = $pdo->prepare('SELECT id, carreira_id, command_uid, chave, engine_commit, total_eventos, payload_json, estado FROM rumo10_f01_outbox WHERE carreira_id = ? ORDER BY id ASC');
+    $qOut = $pdo->prepare('SELECT ' . $colSql('rumo10_f01_outbox') . ' FROM rumo10_f01_outbox WHERE carreira_id = ? ORDER BY id ASC');
     $qOut->execute([$careerId]);
     $outbox = $qOut->fetchAll();
 
-    $qResp = $pdo->prepare('SELECT carreira_id, chave, command_uid, request_hash, versao_anterior, versao_resultante, contract_version, resposta_json FROM rumo10_f01_respostas WHERE carreira_id = ? ORDER BY versao_resultante ASC, chave ASC');
+    $qResp = $pdo->prepare('SELECT ' . $colSql('rumo10_f01_respostas') . ' FROM rumo10_f01_respostas WHERE carreira_id = ? ORDER BY versao_resultante ASC, chave ASC');
     $qResp->execute([$careerId]);
     $respostas = $qResp->fetchAll();
 
@@ -250,6 +292,8 @@ function captureFullDbSnapshot(PDO $pdo, int $careerId): array {
     return [
         'tables' => $tables,
         'table_hashes' => $tableHashes,
+        'schema_coverage' => $coverage,
+        'total_columns_audited' => array_sum($coverage),
         'canonical_sha256' => hash('sha256', json_encode($tableHashes, JSON_THROW_ON_ERROR)),
     ];
 }
@@ -440,20 +484,46 @@ try {
     );
 
     // -------------------------------------------------------------------------
-    // FASES MYSQL CONTROLADAS PELO SUPERVISOR (Unidade B: snapshots completos independentes)
+    // FASES MYSQL CONTROLADAS PELO SUPERVISOR (Unidades A e B — C3)
+    // - Zero fallback administrativo: --worker-db-user obrigatório, efêmero e != admin/root
+    // - Suporte a DB_ADMIN_SOCKET (socket Unix protegido 0700) obrigatório sob --require-os-isolation
+    // - 4 fronteiras completas (init, replay, stale, reload) cobrindo todas as 53 colunas
     // -------------------------------------------------------------------------
+    $snapshotSummary = null;
     if ($runMysql) {
         $dbHost = (string)(getenv('DB_HOST') ?: '');
         $dbPort = (string)(getenv('DB_PORT') ?: '3306');
         $dbName = (string)(getenv('DB_DATABASE') ?: '');
         $supDbUser = (string)(getenv('DB_USERNAME') ?: '');
         $supDbPass = (string)(getenv('DB_PASSWORD') ?: '');
+        $adminSocket = (string)(getenv('DB_ADMIN_SOCKET') ?: '');
 
         if ($dbHost !== '127.0.0.1' || !preg_match('/^(rumo_compatible_synthetic|rumo10_disposable_[a-z0-9_]+)$/', $dbName)) {
             supFail("Banco MySQL não isolado recusado pelo supervisor: host={$dbHost} db={$dbName}");
         }
+        // Unidade B: elimina fallback administrativo — worker DEVE receber credencial DML efêmera dedicada
+        if ($workerDbUser === '' || strtolower($workerDbUser) === 'root' || $workerDbUser === $supDbUser) {
+            supFail('Credencial DML efêmera distinta (--worker-db-user) obrigatória; fallback administrativo recusado');
+        }
+        if ($requireOsIsolation) {
+            if ($adminSocket === '' || !file_exists($adminSocket)) {
+                supFail('Socket Unix administrativo protegido (DB_ADMIN_SOCKET) obrigatório sob --require-os-isolation');
+            }
+            $sockDirPerms = fileperms(dirname($adminSocket)) & 0777;
+            if ($sockDirPerms !== 0700) {
+                supFail(sprintf('Diretório do socket administrativo deve ter permissão 0700 (obtido %04o)', $sockDirPerms));
+            }
+            $sockProbe = runRawProcess(['sudo', '-n', '-u', $workerUser, '--', 'test', '-r', $adminSocket], ['PATH' => '/usr/bin:/bin'], 10);
+            if ($sockProbe[0] === 0) {
+                supFail('Worker tem permissão de leitura no socket administrativo MySQL — violação de isolamento');
+            }
+        }
+
+        $supDsn = ($adminSocket !== '')
+            ? "mysql:unix_socket={$adminSocket};dbname={$dbName};charset=utf8mb4"
+            : "mysql:host={$dbHost};port={$dbPort};dbname={$dbName};charset=utf8mb4";
         $supPdo = new PDO(
-            "mysql:host={$dbHost};port={$dbPort};dbname={$dbName};charset=utf8mb4",
+            $supDsn,
             $supDbUser,
             $supDbPass,
             [
@@ -469,13 +539,13 @@ try {
             ->execute([$email, password_hash('isolated-only', PASSWORD_DEFAULT)]);
         $accountId = (int)$supPdo->lastInsertId();
 
-        // Worker recebe credencial de privilégio mínimo (A2) quando fornecida
+        // Worker recebe EXCLUSIVAMENTE a credencial DML efêmera via TCP 127.0.0.1 (sem DB_ADMIN_SOCKET)
         $workerDbEnv = $sanitizedEnv;
         $workerDbEnv['DB_HOST'] = $dbHost;
         $workerDbEnv['DB_PORT'] = $dbPort;
         $workerDbEnv['DB_DATABASE'] = $dbName;
-        $workerDbEnv['DB_USERNAME'] = ($workerDbUser !== '') ? $workerDbUser : $supDbUser;
-        $workerDbEnv['DB_PASSWORD'] = ($workerDbUser !== '') ? $workerDbPass : $supDbPass;
+        $workerDbEnv['DB_USERNAME'] = $workerDbUser;
+        $workerDbEnv['DB_PASSWORD'] = $workerDbPass;
 
         // FASE 1: criação + comandos originais até finalizar partida
         $initRes = runWorkerPhase(
@@ -495,7 +565,7 @@ try {
         $commandKeys = is_array($dbObs['command_keys'] ?? null) ? $dbObs['command_keys'] : [];
         $lastKey = $commandKeys !== [] ? (string)$commandKeys[count($commandKeys) - 1] : '';
 
-        // SNAPSHOT #1 (diretamente via PDO independente do supervisor após o comando original)
+        // FRONTEIRA 1: Snapshot completo (53 colunas) após comando original
         $snapOriginal = captureFullDbSnapshot($supPdo, $careerId);
 
         // FASE 2: replay com mesma command_key
@@ -511,7 +581,7 @@ try {
         );
         $replayedVersion = (int)($replayRes['mysql_replay']['replayed_version'] ?? -1);
 
-        // SNAPSHOT #2 (diretamente via PDO independente do supervisor após o replay)
+        // FRONTEIRA 2: Snapshot completo (53 colunas) após replay
         $snapAfterReplay = captureFullDbSnapshot($supPdo, $careerId);
 
         // FASE 3: tentativa com versão obsoleta e nova command_key
@@ -529,7 +599,7 @@ try {
         $staleRejected = (bool)($staleRes['mysql_stale']['stale_rejected'] ?? false);
         $staleErrClass = (string)($staleRes['mysql_stale']['stale_error_class'] ?? '');
 
-        // SNAPSHOT #3 (diretamente via PDO independente do supervisor após a tentativa obsoleta)
+        // FRONTEIRA 3: Snapshot completo (53 colunas) após tentativa com versão obsoleta
         $snapAfterStale = captureFullDbSnapshot($supPdo, $careerId);
 
         // FASE 4: recarga da carreira pelo worker
@@ -544,6 +614,19 @@ try {
             $workerUser
         );
         $reloadedObs = $reloadRes['mysql_reload'] ?? [];
+
+        // FRONTEIRA 4: Snapshot completo (53 colunas) após recarga
+        $snapAfterReload = captureFullDbSnapshot($supPdo, $careerId);
+
+        $snapshotSummary = [
+            'schema_coverage' => $snapOriginal['schema_coverage'],
+            'total_columns_audited' => $snapOriginal['total_columns_audited'],
+            'boundary_1_original_sha256' => $snapOriginal['canonical_sha256'],
+            'boundary_2_replay_sha256' => $snapAfterReplay['canonical_sha256'],
+            'boundary_3_stale_sha256' => $snapAfterStale['canonical_sha256'],
+            'boundary_4_reload_sha256' => $snapAfterReload['canonical_sha256'],
+            'admin_socket_used' => ($adminSocket !== ''),
+        ];
 
         // Validação semântica de F05-08 sobre Snapshot #1 (conteúdo integral de carreira, universo, partida e recarga)
         $carRow = $snapOriginal['tables']['rumo10_carreiras'];
@@ -598,23 +681,27 @@ try {
 
         supCheck($f08Ok, 'F05-08', 'Auditoria independente MySQL: carreira, universo, partida finalizada, evento disciplinar e multiplicidade preservados integralmente');
 
-        // F05-09: Imutabilidade integral de conteúdo (todas as 5 tabelas) entre Snap #1, Snap #2 (pós-replay) e Snap #3 (pós-stale)
+        // F05-09: Imutabilidade integral das 53 colunas das 5 tabelas nas 4 fronteiras (original, replay, stale, reload)
         $replayImmutable = $snapAfterReplay['canonical_sha256'] === $snapOriginal['canonical_sha256']
             && $snapAfterReplay['table_hashes'] === $snapOriginal['table_hashes'];
         $staleImmutable = $snapAfterStale['canonical_sha256'] === $snapOriginal['canonical_sha256']
             && $snapAfterStale['table_hashes'] === $snapOriginal['table_hashes'];
+        $reloadImmutable = $snapAfterReload['canonical_sha256'] === $snapOriginal['canonical_sha256']
+            && $snapAfterReload['table_hashes'] === $snapOriginal['table_hashes'];
         $f09Detail = [
             'replayedVersionOk' => ($replayedVersion === $finalVersion),
             'staleRejectedOk' => ($staleRejected && $staleErrClass === 'InvalidArgumentException'),
             'replayImmutable' => $replayImmutable,
             'staleImmutable' => $staleImmutable,
+            'reloadImmutable' => $reloadImmutable,
             'diffReplayTables' => array_keys(array_diff_assoc($snapAfterReplay['table_hashes'], $snapOriginal['table_hashes'])),
             'diffStaleTables' => array_keys(array_diff_assoc($snapAfterStale['table_hashes'], $snapOriginal['table_hashes'])),
+            'diffReloadTables' => array_keys(array_diff_assoc($snapAfterReload['table_hashes'], $snapOriginal['table_hashes'])),
         ];
         supCheck(
-            $f09Detail['replayedVersionOk'] && $f09Detail['staleRejectedOk'] && $replayImmutable && $staleImmutable,
+            $f09Detail['replayedVersionOk'] && $f09Detail['staleRejectedOk'] && $replayImmutable && $staleImmutable && $reloadImmutable,
             'F05-09',
-            'Imutabilidade integral das 5 tabelas (conteúdo e hashes canônicos) após replay e versão obsoleta :: ' . json_encode($f09Detail)
+            'Imutabilidade integral das 53 colunas das 5 tabelas nas 4 fronteiras (original, replay, stale, reload) :: ' . json_encode($f09Detail)
         );
 
         // F05-10: Validação semântica integral de rumo10_decisoes, rumo10_f01_respostas e rumo10_f01_outbox (Snapshot #1)
@@ -755,6 +842,7 @@ echo json_encode([
     'os_isolation' => $osIsolationInfo,
     'target' => $target,
     'mysql_verified' => $runMysql,
+    'snapshot_boundaries' => $snapshotSummary,
     'supervisor_sha256' => $supervisorSha,
     'worker_sha256' => $workerSha,
     'fixtures_sha256' => $fixturesSha,

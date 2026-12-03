@@ -21,9 +21,9 @@ V8_BUILD = "baeec12bc0153980e4fdce31d897343ed753214d"
 V3_CONTRACT = "rumo10-development-v3"
 F05_CONTRACT = "rumo10-discipline-f05-v1"
 
-# Digests canônicos (LF) pinados no produtor confiável (P1-01 / P1-02 / G1-C2)
-TRUSTED_F05_SUPERVISOR_SHA256 = "d3b52558adeea8a251854b6a959b9d7abcaab78340927de98e7d77f961466b1c"
-TRUSTED_F05_WORKER_SHA256 = "8f10e9b3bd067f9a9ae4f649c0a5456b0b563b25c99cd930e08c654bbe616cba"
+# Digests canônicos (LF) pinados no produtor confiável (P1-01 / P1-02 / G1-C3)
+TRUSTED_F05_SUPERVISOR_SHA256 = "4a36d3050704bab396a36e934c857ff0381cec12caf6b8743337862cd1d6100a"
+TRUSTED_F05_WORKER_SHA256 = "a1a05d167fd1fc08e9077d408a51ee3311465a9070ec938891656654fd3371e7"
 TRUSTED_F05_FIXTURES_SHA256 = "5ffa60edb82ed65fd527a9dd4d686f5a18605603fa7f8a254c0239d8849e11d7"
 TRUSTED_F05_AUX_MANIFEST_SHA256 = "b68cf021911fa2e732511534c8f868fe6a93a714d2a89669c47d35f722839abd"
 
@@ -141,8 +141,9 @@ def bootstrap_disposable_schema_trusted(
 
     bootstrap_code = r"""
 $host = getenv('DB_HOST'); $port = getenv('DB_PORT') ?: '3306'; $db = getenv('DB_DATABASE');
-$user = getenv('DB_USERNAME'); $pass = getenv('DB_PASSWORD'); $root = $argv[1];
-$pdo = new PDO("mysql:host={$host};port={$port};dbname={$db};charset=utf8mb4", $user, $pass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$user = getenv('DB_USERNAME'); $pass = getenv('DB_PASSWORD'); $sock = getenv('DB_ADMIN_SOCKET') ?: ''; $root = $argv[1];
+$dsn = ($sock !== '') ? "mysql:unix_socket={$sock};dbname={$db};charset=utf8mb4" : "mysql:host={$host};port={$port};dbname={$db};charset=utf8mb4";
+$pdo = new PDO($dsn, $user, $pass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
 $has009 = $pdo->query("SHOW TABLES LIKE 'rumo10_f01_respostas'")->fetchColumn();
 if ($has009 !== false) { exit(0); }
 foreach (['001.sql','002.sql','003.sql','004.sql','005-growth.sql','006-balance-and-maintenance.sql'] as $sql) {
@@ -165,14 +166,15 @@ foreach (['007-recalibracao-ofensiva.sql','008-penalties-balance.sql','009-f01-c
 
 
 def create_least_privilege_worker_db_user(php_bin: str, admin_env: dict, db_name: str) -> tuple[str, str]:
-    """A2: Cria credencial MySQL efêmera de privilégio mínimo (somente DML no banco descartável)."""
+    """A2 / Unidade B: Cria credencial MySQL efêmera de privilégio mínimo (somente DML no banco descartável)."""
     worker_user = f"f05_w_{secrets.token_hex(4)}"
     worker_pass = secrets.token_hex(16)
     code = r"""
-$host = getenv('DB_HOST'); $port = getenv('DB_PORT') ?: '3306';
+$host = getenv('DB_HOST'); $port = getenv('DB_PORT') ?: '3306'; $sock = getenv('DB_ADMIN_SOCKET') ?: '';
 $user = getenv('DB_USERNAME'); $pass = getenv('DB_PASSWORD');
 $db = $argv[1]; $wUser = $argv[2]; $wPass = $argv[3];
-$pdo = new PDO("mysql:host={$host};port={$port};charset=utf8mb4", $user, $pass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$dsn = ($sock !== '') ? "mysql:unix_socket={$sock};charset=utf8mb4" : "mysql:host={$host};port={$port};charset=utf8mb4";
+$pdo = new PDO($dsn, $user, $pass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
 $pdo->exec("DROP USER IF EXISTS '{$wUser}'@'127.0.0.1'");
 $pdo->exec("CREATE USER '{$wUser}'@'127.0.0.1' IDENTIFIED BY '{$wPass}'");
 $pdo->exec("GRANT SELECT, INSERT, UPDATE, DELETE ON `{$db}`.* TO '{$wUser}'@'127.0.0.1'");
@@ -186,9 +188,10 @@ $pdo->exec("FLUSH PRIVILEGES");
 
 def drop_least_privilege_worker_db_user(php_bin: str, admin_env: dict, worker_user: str) -> None:
     code = r"""
-$host = getenv('DB_HOST'); $port = getenv('DB_PORT') ?: '3306';
+$host = getenv('DB_HOST'); $port = getenv('DB_PORT') ?: '3306'; $sock = getenv('DB_ADMIN_SOCKET') ?: '';
 $user = getenv('DB_USERNAME'); $pass = getenv('DB_PASSWORD'); $wUser = $argv[1];
-$pdo = new PDO("mysql:host={$host};port={$port};charset=utf8mb4", $user, $pass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$dsn = ($sock !== '') ? "mysql:unix_socket={$sock};charset=utf8mb4" : "mysql:host={$host};port={$port};charset=utf8mb4";
+$pdo = new PDO($dsn, $user, $pass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
 $pdo->exec("DROP USER IF EXISTS '{$wUser}'@'127.0.0.1'");
 """
     subprocess.run([php_bin, "-r", code, worker_user], env=admin_env, capture_output=True, text=True)
@@ -226,9 +229,14 @@ def verify_f05_payload(
 
     sup_env = {}
     for k in ("PATH", "Path", "SYSTEMROOT", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP",
-              "DB_HOST", "DB_PORT", "DB_DATABASE", "DB_USERNAME", "DB_PASSWORD"):
+              "DB_HOST", "DB_PORT", "DB_DATABASE", "DB_USERNAME", "DB_PASSWORD", "DB_ADMIN_SOCKET"):
         if k in os.environ:
             sup_env[k] = os.environ[k]
+
+    if require_os_isolation:
+        admin_sock = sup_env.get("DB_ADMIN_SOCKET", "")
+        if not admin_sock or not Path(admin_sock).exists():
+            raise SystemExit("Protected Unix admin socket (DB_ADMIN_SOCKET) required under --require-os-isolation")
 
     bootstrap_disposable_schema_trusted(trusted_repo_root, aux_manifest_path, php_bin, sup_env)
     w_db_user, w_db_pass = create_least_privilege_worker_db_user(php_bin, sup_env, db_name)
@@ -264,12 +272,20 @@ def verify_f05_payload(
                     f"F05 supervisor returned non-JSON output (exit {proc.returncode}): {proc.stderr[:400]}"
                 ) from exc
 
+            snap_bounds = report.get("snapshot_boundaries") or {}
+            b1 = snap_bounds.get("boundary_1_original_sha256")
             if (
                 proc.returncode != 0
                 or report.get("ok") is not True
                 or report.get("supervisor_isolated") is not True
                 or report.get("mysql_verified") is not True
                 or (require_os_isolation and not isinstance(report.get("os_isolation"), dict))
+                or (require_os_isolation and snap_bounds.get("admin_socket_used") is not True)
+                or int(snap_bounds.get("total_columns_audited", 0)) != 53
+                or not b1
+                or snap_bounds.get("boundary_2_replay_sha256") != b1
+                or snap_bounds.get("boundary_3_stale_sha256") != b1
+                or snap_bounds.get("boundary_4_reload_sha256") != b1
                 or report.get("contract") != F05_CONTRACT
                 or report.get("supervisor_sha256") != TRUSTED_F05_SUPERVISOR_SHA256
                 or report.get("worker_sha256") != TRUSTED_F05_WORKER_SHA256
@@ -292,6 +308,7 @@ def verify_f05_payload(
                 "os_isolation": report.get("os_isolation"),
                 "mysql_least_privilege_user": True,
                 "mysql_verified": True,
+                "snapshot_boundaries": snap_bounds,
                 "supervisor_sha256": TRUSTED_F05_SUPERVISOR_SHA256,
                 "worker_sha256": TRUSTED_F05_WORKER_SHA256,
                 "fixtures_sha256": TRUSTED_F05_FIXTURES_SHA256,

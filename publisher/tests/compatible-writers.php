@@ -184,32 +184,45 @@ ck(($incompatible['error_class']===InvalidArgumentException::class && $incompati
     diagnostic($incompatible['exit_code'],$incompatible));
 ck(snapshot($db,$next['id'])===$state,'rejected old writer leaves pending penalty save unchanged');
 
-// Contrato F05 (rumo10-discipline-f05-v1): verificação comportamental isolada (supervisor + worker) em MySQL 8.0 nativo
+// Contrato F05 (rumo10-discipline-f05-v1): verificação comportamental isolada (supervisor + worker DML efêmero) em MySQL 8.0 nativo
 $f05Supervisor = __DIR__ . '/f05-oracle-supervisor.php';
 $f05Worker = __DIR__ . '/f05-oracle-worker.php';
 $f05Fixtures = __DIR__ . '/f05-saves.json';
 $f05AuxManifest = __DIR__ . '/f05-aux-manifest.json';
-[$f05Code, $f05Result] = runFixtureProcess(
-    [
-        PHP_BINARY, $f05Supervisor,
-        '--target', $root,
-        '--worker', $f05Worker,
-        '--fixtures', $f05Fixtures,
-        '--aux-manifest', $f05AuxManifest,
-        '--aux-root', $root,
-        '--mysql',
-    ],
-    'F05 behavioral contract / native MySQL'
-);
+$f05WorkerDbUser = 'f05_ci_' . bin2hex(random_bytes(4));
+$f05WorkerDbPass = bin2hex(random_bytes(16));
+$db->exec("DROP USER IF EXISTS '{$f05WorkerDbUser}'@'127.0.0.1'");
+$db->exec("CREATE USER '{$f05WorkerDbUser}'@'127.0.0.1' IDENTIFIED BY '{$f05WorkerDbPass}'");
+$db->exec("GRANT SELECT, INSERT, UPDATE, DELETE ON `rumo_compatible_synthetic`.* TO '{$f05WorkerDbUser}'@'127.0.0.1'");
+$db->exec('FLUSH PRIVILEGES');
+try {
+    [$f05Code, $f05Result] = runFixtureProcess(
+        [
+            PHP_BINARY, $f05Supervisor,
+            '--target', $root,
+            '--worker', $f05Worker,
+            '--fixtures', $f05Fixtures,
+            '--aux-manifest', $f05AuxManifest,
+            '--aux-root', $root,
+            '--worker-db-user', $f05WorkerDbUser,
+            '--worker-db-pass', $f05WorkerDbPass,
+            '--mysql',
+        ],
+        'F05 behavioral contract / native MySQL'
+    );
+} finally {
+    $db->exec("DROP USER IF EXISTS '{$f05WorkerDbUser}'@'127.0.0.1'");
+}
 ck(
     $f05Code === 0
     && ($f05Result['ok'] ?? false) === true
     && ($f05Result['supervisor_isolated'] ?? false) === true
     && ($f05Result['contract'] ?? '') === 'rumo10-discipline-f05-v1'
     && ($f05Result['mysql_verified'] ?? false) === true
+    && (int)($f05Result['snapshot_boundaries']['total_columns_audited'] ?? 0) === 53
     && (int)($f05Result['checks_passed'] ?? 0) === 12
     && (int)($f05Result['checks_total'] ?? 0) === 12,
-    'F05 isolated supervisor+worker approved all 12 semantic controls in native MySQL'
+    'F05 isolated supervisor+worker approved all 12 semantic controls (53 columns, 4 boundaries) in native MySQL'
 );
 
 echo json_encode(['passed'=>count($checks),'checks'=>$checks,'contract'=>'rumo10-development-v3',

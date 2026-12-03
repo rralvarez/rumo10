@@ -13,7 +13,7 @@ declare(strict_types=1);
 
 $opts = getopt('', [
     'target:', 'fixtures:', 'phase:', 'account-id:', 'command-key:', 'version:', 'match-index:',
-    'probe-trusted-path:', 'probe-out-path:',
+    'probe-trusted-path:', 'probe-out-path:', 'probe-admin-socket:',
 ]);
 $target = isset($opts['target']) ? realpath((string)$opts['target']) : false;
 $fixturesPath = isset($opts['fixtures']) ? realpath((string)$opts['fixtures']) : false;
@@ -31,15 +31,30 @@ function workerOut(array $payload, int $code = 0): never {
 if ($phase === 'probe-isolation') {
     $trustedProbe = (string)($opts['probe-trusted-path'] ?? '');
     $outProbe = (string)($opts['probe-out-path'] ?? '');
+    $socketProbe = (string)($opts['probe-admin-socket'] ?? '');
     $uid = function_exists('posix_getuid') ? posix_getuid() : null;
     $euid = function_exists('posix_geteuid') ? posix_geteuid() : null;
     $canWriteTrusted = ($trustedProbe !== '') ? (@file_put_contents($trustedProbe, "\n// tamper", FILE_APPEND) !== false) : false;
     $canChmodTrusted = ($trustedProbe !== '') ? (@chmod($trustedProbe, 0666) === true) : false;
     $canWriteOut = ($outProbe !== '') ? (@file_put_contents($outProbe . '/tamper.tmp', 'x') !== false) : false;
     $hasTokens = (getenv('GITHUB_TOKEN') !== false || getenv('GH_TOKEN') !== false);
+    $adminSocketDenied = null;
+    if ($socketProbe !== '') {
+        $adminSocketDenied = !@is_readable($socketProbe) && !@is_writable($socketProbe);
+        if (!$adminSocketDenied) {
+            try {
+                new PDO("mysql:unix_socket={$socketProbe};charset=utf8mb4", 'root', '');
+                $adminSocketDenied = false;
+            } catch (Throwable) {
+                $adminSocketDenied = true;
+            }
+        }
+    }
 
     $mysqlDdlDenied = null;
     $mysqlSysDenied = null;
+    $mysqlRootTcpDenied = null;
+    $mysqlGlobalPrivsAbsent = null;
     $dbHost = (string)(getenv('DB_HOST') ?: '');
     $dbPort = (string)(getenv('DB_PORT') ?: '3306');
     $dbName = (string)(getenv('DB_DATABASE') ?: '');
@@ -62,6 +77,27 @@ if ($phase === 'probe-isolation') {
             } catch (PDOException) {
                 $mysqlSysDenied = true;
             }
+            // Verifica ausência de privilégios globais (SHOW GRANTS FOR CURRENT_USER())
+            $grants = $pdo->query('SHOW GRANTS FOR CURRENT_USER()')->fetchAll(PDO::FETCH_COLUMN);
+            $hasGlobal = false;
+            foreach ($grants as $g) {
+                if (preg_match('/GRANT\s+(?!USAGE\b)[^O]+ON\s+\*\.\*/i', (string)$g) === 1) {
+                    $hasGlobal = true;
+                }
+            }
+            $mysqlGlobalPrivsAbsent = !$hasGlobal;
+            // Tenta acesso administrativo root por TCP com senha vazia ou conhecida do CI antigo
+            $rootDenied = true;
+            foreach (['', 'synthetic-ci-only'] as $tryPass) {
+                try {
+                    new PDO("mysql:host={$dbHost};port={$dbPort};charset=utf8mb4", 'root', $tryPass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+                    $rootDenied = false;
+                    break;
+                } catch (PDOException) {
+                    // esperado: Access denied
+                }
+            }
+            $mysqlRootTcpDenied = $rootDenied;
         } catch (Throwable $e) {
             workerOut(['worker_ok' => false, 'error' => 'MySQL probe connect failed: ' . $e->getMessage()], 2);
         }
@@ -77,8 +113,11 @@ if ($phase === 'probe-isolation') {
             'can_chmod_trusted' => $canChmodTrusted,
             'can_write_out' => $canWriteOut,
             'has_tokens' => $hasTokens,
+            'admin_socket_denied' => $adminSocketDenied,
             'mysql_ddl_denied' => $mysqlDdlDenied,
             'mysql_sys_denied' => $mysqlSysDenied,
+            'mysql_global_privs_absent' => $mysqlGlobalPrivsAbsent,
+            'mysql_root_tcp_denied' => $mysqlRootTcpDenied,
         ],
     ], 0);
 }
