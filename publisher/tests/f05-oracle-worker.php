@@ -13,7 +13,8 @@ declare(strict_types=1);
 
 $opts = getopt('', [
     'target:', 'fixtures:', 'phase:', 'account-id:', 'command-key:', 'version:', 'match-index:',
-    'probe-trusted-path:', 'probe-out-path:', 'probe-admin-socket:',
+    'probe-trusted-path:', 'probe-staging-path:', 'probe-out-path:', 'probe-admin-socket:',
+    'probe-admin-user:', 'isolation-nonce:',
 ]);
 $target = isset($opts['target']) ? realpath((string)$opts['target']) : false;
 $fixturesPath = isset($opts['fixtures']) ? realpath((string)$opts['fixtures']) : false;
@@ -28,33 +29,88 @@ function workerOut(array $payload, int $code = 0): never {
     exit($code);
 }
 
+/**
+ * Valida SHOW GRANTS FOR CURRENT_USER() por allowlist estrita (P1-02 / C4).
+ * Aceita SOMENTE USAGE em *.* e {SELECT, INSERT, UPDATE, DELETE} em `<dbName>`.*, sem GRANT OPTION nem roles.
+ */
+function evaluateWorkerGrantsAllowlist(array $grants, string $dbName): array {
+    $allowedDml = ['DELETE', 'INSERT', 'SELECT', 'UPDATE'];
+    $violations = [];
+    $sawUsage = false;
+    $sawSchemaDml = false;
+
+    foreach ($grants as $raw) {
+        $line = trim((string)$raw);
+        if ($line === '') {
+            continue;
+        }
+        if (stripos($line, 'GRANT OPTION') !== false || stripos($line, 'PROXY') !== false) {
+            $violations[] = $line;
+            continue;
+        }
+        if (preg_match('/^GRANT\s+USAGE\s+ON\s+\*\.\*\s+TO\s+`[^`]+`@`[^`]+`$/i', $line) === 1) {
+            $sawUsage = true;
+            continue;
+        }
+        if (preg_match('/^GRANT\s+([A-Z,\s]+)\s+ON\s+`([^`]+)`\.\*\s+TO\s+`[^`]+`@`[^`]+`$/i', $line, $m) === 1) {
+            $grantDb = str_replace('\_', '_', $m[2]);
+            $privs = array_values(array_filter(array_map(
+                static fn(string $p): string => strtoupper(trim($p)),
+                explode(',', $m[1])
+            ), static fn(string $p): bool => $p !== ''));
+            sort($privs);
+            if ($grantDb === $dbName && $privs === $allowedDml) {
+                $sawSchemaDml = true;
+                continue;
+            }
+        }
+        $violations[] = $line;
+    }
+
+    return [
+        'ok' => ($sawUsage && $sawSchemaDml && $violations === []),
+        'saw_usage' => $sawUsage,
+        'saw_schema_dml' => $sawSchemaDml,
+        'grants_count' => count($grants),
+        'violations' => $violations,
+    ];
+}
+
 if ($phase === 'probe-isolation') {
     $trustedProbe = (string)($opts['probe-trusted-path'] ?? '');
+    $stagingProbe = (string)($opts['probe-staging-path'] ?? '');
     $outProbe = (string)($opts['probe-out-path'] ?? '');
     $socketProbe = (string)($opts['probe-admin-socket'] ?? '');
+    $probeAdminUser = (string)($opts['probe-admin-user'] ?? 'root');
+    $isolationNonce = (string)($opts['isolation-nonce'] ?? '');
     $uid = function_exists('posix_getuid') ? posix_getuid() : null;
     $euid = function_exists('posix_geteuid') ? posix_geteuid() : null;
     $canWriteTrusted = ($trustedProbe !== '') ? (@file_put_contents($trustedProbe, "\n// tamper", FILE_APPEND) !== false) : false;
     $canChmodTrusted = ($trustedProbe !== '') ? (@chmod($trustedProbe, 0666) === true) : false;
+    $canWriteStaging = ($stagingProbe !== '') ? (@file_put_contents($stagingProbe, "\n// tamper", FILE_APPEND) !== false) : false;
+    $canChmodStaging = ($stagingProbe !== '') ? (@chmod($stagingProbe, 0666) === true) : false;
     $canWriteOut = ($outProbe !== '') ? (@file_put_contents($outProbe . '/tamper.tmp', 'x') !== false) : false;
     $hasTokens = (getenv('GITHUB_TOKEN') !== false || getenv('GH_TOKEN') !== false);
     $adminSocketDenied = null;
     if ($socketProbe !== '') {
-        $adminSocketDenied = !@is_readable($socketProbe) && !@is_writable($socketProbe);
-        if (!$adminSocketDenied) {
-            try {
-                new PDO("mysql:unix_socket={$socketProbe};charset=utf8mb4", 'root', '');
-                $adminSocketDenied = false;
-            } catch (Throwable) {
-                $adminSocketDenied = true;
-            }
+        $fsDenied = !@is_readable($socketProbe) && !@is_writable($socketProbe);
+        $pdoDenied = false;
+        try {
+            new PDO("mysql:unix_socket={$socketProbe};charset=utf8mb4", $probeAdminUser !== '' ? $probeAdminUser : 'root', '');
+            $pdoDenied = false;
+        } catch (Throwable) {
+            $pdoDenied = true;
         }
+        $adminSocketDenied = ($fsDenied && $pdoDenied);
     }
 
+    $dmlConnectionOk = false;
     $mysqlDdlDenied = null;
     $mysqlSysDenied = null;
-    $mysqlRootTcpDenied = null;
-    $mysqlGlobalPrivsAbsent = null;
+    $workerGrantsEval = null;
+    $tcpAdminAuthRefused = null;
+    $tcpAdminProbeCodes = [];
+    $probeInconclusive = false;
     $dbHost = (string)(getenv('DB_HOST') ?: '');
     $dbPort = (string)(getenv('DB_PORT') ?: '3306');
     $dbName = (string)(getenv('DB_DATABASE') ?: '');
@@ -65,39 +121,55 @@ if ($phase === 'probe-isolation') {
             $pdo = new PDO("mysql:host={$dbHost};port={$dbPort};dbname={$dbName};charset=utf8mb4", $dbUser, $dbPass, [
                 PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
             ]);
+            $dmlConnectionOk = ((int)$pdo->query('SELECT 1')->fetchColumn() === 1);
             try {
                 $pdo->exec('CREATE TABLE IF NOT EXISTS _f05_worker_forbidden_ddl (id INT)');
                 $mysqlDdlDenied = false;
-            } catch (PDOException) {
-                $mysqlDdlDenied = true;
+            } catch (PDOException $e) {
+                $errCode = (int)($e->errorInfo[1] ?? 0);
+                $mysqlDdlDenied = in_array($errCode, [1142, 1044], true);
+                if (!$mysqlDdlDenied) {
+                    $probeInconclusive = true;
+                }
             }
             try {
                 $pdo->query('SELECT user FROM mysql.user LIMIT 1');
                 $mysqlSysDenied = false;
-            } catch (PDOException) {
-                $mysqlSysDenied = true;
+            } catch (PDOException $e) {
+                $errCode = (int)($e->errorInfo[1] ?? 0);
+                $mysqlSysDenied = in_array($errCode, [1142, 1044], true);
+                if (!$mysqlSysDenied) {
+                    $probeInconclusive = true;
+                }
             }
-            // Verifica ausência de privilégios globais (SHOW GRANTS FOR CURRENT_USER())
+            // Allowlist estrita sobre SHOW GRANTS FOR CURRENT_USER()
             $grants = $pdo->query('SHOW GRANTS FOR CURRENT_USER()')->fetchAll(PDO::FETCH_COLUMN);
-            $hasGlobal = false;
-            foreach ($grants as $g) {
-                if (preg_match('/GRANT\s+(?!USAGE\b)[^O]+ON\s+\*\.\*/i', (string)$g) === 1) {
-                    $hasGlobal = true;
+            $workerGrantsEval = evaluateWorkerGrantsAllowlist($grants, $dbName);
+
+            // Sonda ativa de recusa administrativa por TCP (exige rejeição explícita de autenticação/host, nunca erro de rede)
+            $adminUsersToProbe = array_values(array_unique(array_filter(['root', $probeAdminUser], static fn(string $u): bool => $u !== '')));
+            $allExplicitlyRefused = true;
+            foreach ($adminUsersToProbe as $aUser) {
+                foreach (['', 'synthetic-ci-only'] as $tryPass) {
+                    try {
+                        new PDO("mysql:host={$dbHost};port={$dbPort};charset=utf8mb4", $aUser, $tryPass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+                        $allExplicitlyRefused = false;
+                        $tcpAdminProbeCodes[] = ['user' => $aUser, 'result' => 'CONNECTED_UNEXPECTEDLY'];
+                        break 2;
+                    } catch (PDOException $e) {
+                        $errCode = (int)($e->errorInfo[1] ?? $e->getCode());
+                        // Códigos explícitos de rejeição de autenticação/host pelo MySQL (1045, 1130, 1698, 1044)
+                        if (in_array($errCode, [1045, 1130, 1698, 1044], true)) {
+                            $tcpAdminProbeCodes[] = ['user' => $aUser, 'code' => $errCode, 'result' => 'REFUSED'];
+                        } else {
+                            $allExplicitlyRefused = false;
+                            $probeInconclusive = true;
+                            $tcpAdminProbeCodes[] = ['user' => $aUser, 'code' => $errCode, 'result' => 'INCONCLUSIVE'];
+                        }
+                    }
                 }
             }
-            $mysqlGlobalPrivsAbsent = !$hasGlobal;
-            // Tenta acesso administrativo root por TCP com senha vazia ou conhecida do CI antigo
-            $rootDenied = true;
-            foreach (['', 'synthetic-ci-only'] as $tryPass) {
-                try {
-                    new PDO("mysql:host={$dbHost};port={$dbPort};charset=utf8mb4", 'root', $tryPass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
-                    $rootDenied = false;
-                    break;
-                } catch (PDOException) {
-                    // esperado: Access denied
-                }
-            }
-            $mysqlRootTcpDenied = $rootDenied;
+            $tcpAdminAuthRefused = ($allExplicitlyRefused && !$probeInconclusive && $tcpAdminProbeCodes !== []);
         } catch (Throwable $e) {
             workerOut(['worker_ok' => false, 'error' => 'MySQL probe connect failed: ' . $e->getMessage()], 2);
         }
@@ -106,18 +178,26 @@ if ($phase === 'probe-isolation') {
     workerOut([
         'worker_ok' => true,
         'probe' => [
+            'isolation_nonce' => $isolationNonce,
             'os' => PHP_OS_FAMILY,
             'uid' => $uid,
             'euid' => $euid,
             'can_write_trusted' => $canWriteTrusted,
             'can_chmod_trusted' => $canChmodTrusted,
+            'can_write_staging' => $canWriteStaging,
+            'can_chmod_staging' => $canChmodStaging,
             'can_write_out' => $canWriteOut,
             'has_tokens' => $hasTokens,
             'admin_socket_denied' => $adminSocketDenied,
+            'dml_connection_ok' => $dmlConnectionOk,
             'mysql_ddl_denied' => $mysqlDdlDenied,
             'mysql_sys_denied' => $mysqlSysDenied,
-            'mysql_global_privs_absent' => $mysqlGlobalPrivsAbsent,
-            'mysql_root_tcp_denied' => $mysqlRootTcpDenied,
+            'worker_grants_allowlist_ok' => is_array($workerGrantsEval) ? $workerGrantsEval['ok'] : null,
+            'worker_grants_violations' => is_array($workerGrantsEval) ? $workerGrantsEval['violations'] : [],
+            'mysql_global_privs_absent' => is_array($workerGrantsEval) ? $workerGrantsEval['ok'] : null,
+            'tcp_admin_auth_refused' => $tcpAdminAuthRefused,
+            'tcp_admin_probe_codes' => $tcpAdminProbeCodes,
+            'probe_inconclusive' => $probeInconclusive,
         ],
     ], 0);
 }

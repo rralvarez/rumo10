@@ -21,11 +21,12 @@ V8_BUILD = "baeec12bc0153980e4fdce31d897343ed753214d"
 V3_CONTRACT = "rumo10-development-v3"
 F05_CONTRACT = "rumo10-discipline-f05-v1"
 
-# Digests canônicos (LF) pinados no produtor confiável (P1-01 / P1-02 / G1-C3)
-TRUSTED_F05_SUPERVISOR_SHA256 = "4a36d3050704bab396a36e934c857ff0381cec12caf6b8743337862cd1d6100a"
-TRUSTED_F05_WORKER_SHA256 = "a1a05d167fd1fc08e9077d408a51ee3311465a9070ec938891656654fd3371e7"
+# Digests canônicos (LF) pinados no produtor confiável (P1-01 / P1-02 / G1-C4)
+TRUSTED_F05_SUPERVISOR_SHA256 = "8d36176c8750fa459304c7b9a1cd04e94cdd440743ca9004375981e7980a676e"
+TRUSTED_F05_WORKER_SHA256 = "ca3ad2a0aa0dabcdd0d43bdea96302dfce015ca82f139b4dad22432c4d5e7fa9"
 TRUSTED_F05_FIXTURES_SHA256 = "5ffa60edb82ed65fd527a9dd4d686f5a18605603fa7f8a254c0239d8849e11d7"
 TRUSTED_F05_AUX_MANIFEST_SHA256 = "b68cf021911fa2e732511534c8f868fe6a93a714d2a89669c47d35f722839abd"
+EXPECTED_F05_CHECKS_TOTAL = 13
 
 MANDATORY_COMPAT_STEP = "Real native MySQL old and new writers"
 
@@ -165,36 +166,37 @@ foreach (['007-recalibracao-ofensiva.sql','008-penalties-balance.sql','009-f01-c
         raise SystemExit(f"Trusted disposable MySQL schema bootstrap failed: {(proc.stderr or proc.stdout)[:400]}")
 
 
-def create_least_privilege_worker_db_user(php_bin: str, admin_env: dict, db_name: str) -> tuple[str, str]:
-    """A2 / Unidade B: Cria credencial MySQL efêmera de privilégio mínimo (somente DML no banco descartável)."""
+def create_least_privilege_worker_db_user(php_bin: str, admin_env: dict, db_name: str) -> tuple[str, str, str]:
+    """A2 / Unidade B / §5: Cria credencial MySQL efêmera de privilégio mínimo compatível com loopback e bridge Docker."""
     worker_user = f"f05_w_{secrets.token_hex(4)}"
     worker_pass = secrets.token_hex(16)
+    worker_host = admin_env.get("DB_WORKER_HOST", "%") or "%"
     code = r"""
 $host = getenv('DB_HOST'); $port = getenv('DB_PORT') ?: '3306'; $sock = getenv('DB_ADMIN_SOCKET') ?: '';
 $user = getenv('DB_USERNAME'); $pass = getenv('DB_PASSWORD');
-$db = $argv[1]; $wUser = $argv[2]; $wPass = $argv[3];
+$db = $argv[1]; $wUser = $argv[2]; $wPass = $argv[3]; $wHost = $argv[4];
 $dsn = ($sock !== '') ? "mysql:unix_socket={$sock};charset=utf8mb4" : "mysql:host={$host};port={$port};charset=utf8mb4";
 $pdo = new PDO($dsn, $user, $pass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
-$pdo->exec("DROP USER IF EXISTS '{$wUser}'@'127.0.0.1'");
-$pdo->exec("CREATE USER '{$wUser}'@'127.0.0.1' IDENTIFIED BY '{$wPass}'");
-$pdo->exec("GRANT SELECT, INSERT, UPDATE, DELETE ON `{$db}`.* TO '{$wUser}'@'127.0.0.1'");
+$pdo->exec("DROP USER IF EXISTS '{$wUser}'@'{$wHost}'");
+$pdo->exec("CREATE USER '{$wUser}'@'{$wHost}' IDENTIFIED BY '{$wPass}'");
+$pdo->exec("GRANT SELECT, INSERT, UPDATE, DELETE ON `{$db}`.* TO '{$wUser}'@'{$wHost}'");
 $pdo->exec("FLUSH PRIVILEGES");
 """
-    proc = subprocess.run([php_bin, "-r", code, db_name, worker_user, worker_pass], env=admin_env, capture_output=True, text=True)
+    proc = subprocess.run([php_bin, "-r", code, db_name, worker_user, worker_pass, worker_host], env=admin_env, capture_output=True, text=True)
     if proc.returncode != 0:
         raise SystemExit(f"Failed to provision least-privilege MySQL worker user: {(proc.stderr or proc.stdout)[:400]}")
-    return worker_user, worker_pass
+    return worker_user, worker_pass, worker_host
 
 
-def drop_least_privilege_worker_db_user(php_bin: str, admin_env: dict, worker_user: str) -> None:
+def drop_least_privilege_worker_db_user(php_bin: str, admin_env: dict, worker_user: str, worker_host: str) -> None:
     code = r"""
 $host = getenv('DB_HOST'); $port = getenv('DB_PORT') ?: '3306'; $sock = getenv('DB_ADMIN_SOCKET') ?: '';
-$user = getenv('DB_USERNAME'); $pass = getenv('DB_PASSWORD'); $wUser = $argv[1];
+$user = getenv('DB_USERNAME'); $pass = getenv('DB_PASSWORD'); $wUser = $argv[1]; $wHost = $argv[2];
 $dsn = ($sock !== '') ? "mysql:unix_socket={$sock};charset=utf8mb4" : "mysql:host={$host};port={$port};charset=utf8mb4";
 $pdo = new PDO($dsn, $user, $pass, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
-$pdo->exec("DROP USER IF EXISTS '{$wUser}'@'127.0.0.1'");
+$pdo->exec("DROP USER IF EXISTS '{$wUser}'@'{$wHost}'");
 """
-    subprocess.run([php_bin, "-r", code, worker_user], env=admin_env, capture_output=True, text=True)
+    subprocess.run([php_bin, "-r", code, worker_user, worker_host], env=admin_env, capture_output=True, text=True)
 
 
 def verify_f05_payload(
@@ -229,17 +231,19 @@ def verify_f05_payload(
 
     sup_env = {}
     for k in ("PATH", "Path", "SYSTEMROOT", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP",
-              "DB_HOST", "DB_PORT", "DB_DATABASE", "DB_USERNAME", "DB_PASSWORD", "DB_ADMIN_SOCKET"):
+              "DB_HOST", "DB_PORT", "DB_DATABASE", "DB_USERNAME", "DB_PASSWORD", "DB_ADMIN_SOCKET", "DB_WORKER_HOST"):
         if k in os.environ:
             sup_env[k] = os.environ[k]
 
+    admin_sock = sup_env.get("DB_ADMIN_SOCKET", "")
     if require_os_isolation:
-        admin_sock = sup_env.get("DB_ADMIN_SOCKET", "")
         if not admin_sock or not Path(admin_sock).exists():
             raise SystemExit("Protected Unix admin socket (DB_ADMIN_SOCKET) required under --require-os-isolation")
 
     bootstrap_disposable_schema_trusted(trusted_repo_root, aux_manifest_path, php_bin, sup_env)
-    w_db_user, w_db_pass = create_least_privilege_worker_db_user(php_bin, sup_env, db_name)
+    w_db_user, w_db_pass, w_db_host = create_least_privilege_worker_db_user(php_bin, sup_env, db_name)
+    isolation_nonce = secrets.token_hex(16)
+    expected_worker_user = worker_user or "nobody"
 
     try:
         with tempfile.TemporaryDirectory(prefix="r10-f05-verify-") as tmp:
@@ -257,10 +261,11 @@ def verify_f05_payload(
                 "--aux-root", str(aux_root),
                 "--worker-db-user", w_db_user,
                 "--worker-db-pass", w_db_pass,
+                "--isolation-nonce", isolation_nonce,
                 "--mysql",
             ]
             if require_os_isolation:
-                cmd += ["--require-os-isolation", "--worker-user", worker_user or "nobody"]
+                cmd += ["--require-os-isolation", "--worker-user", expected_worker_user]
             elif worker_user:
                 cmd += ["--worker-user", worker_user]
 
@@ -272,30 +277,84 @@ def verify_f05_payload(
                     f"F05 supervisor returned non-JSON output (exit {proc.returncode}): {proc.stderr[:400]}"
                 ) from exc
 
-            snap_bounds = report.get("snapshot_boundaries") or {}
-            b1 = snap_bounds.get("boundary_1_original_sha256")
-            if (
-                proc.returncode != 0
-                or report.get("ok") is not True
-                or report.get("supervisor_isolated") is not True
-                or report.get("mysql_verified") is not True
-                or (require_os_isolation and not isinstance(report.get("os_isolation"), dict))
-                or (require_os_isolation and snap_bounds.get("admin_socket_used") is not True)
-                or int(snap_bounds.get("total_columns_audited", 0)) != 53
-                or not b1
-                or snap_bounds.get("boundary_2_replay_sha256") != b1
-                or snap_bounds.get("boundary_3_stale_sha256") != b1
-                or snap_bounds.get("boundary_4_reload_sha256") != b1
-                or report.get("contract") != F05_CONTRACT
-                or report.get("supervisor_sha256") != TRUSTED_F05_SUPERVISOR_SHA256
-                or report.get("worker_sha256") != TRUSTED_F05_WORKER_SHA256
-                or report.get("fixtures_sha256") != TRUSTED_F05_FIXTURES_SHA256
-                or report.get("aux_manifest_sha256") != TRUSTED_F05_AUX_MANIFEST_SHA256
-                or int(report.get("checks_passed", 0)) != 12
-                or int(report.get("checks_total", 0)) != 12
-            ):
+            snap_bounds = report.get("snapshot_boundaries")
+            init_state = report.get("initial_state_validation")
+            mysql_iso = report.get("mysql_isolation")
+            os_iso = report.get("os_isolation")
+
+            b1 = snap_bounds.get("boundary_1_original_sha256") if isinstance(snap_bounds, dict) else None
+            basic_ok = (
+                proc.returncode == 0
+                and report.get("ok") is True
+                and report.get("supervisor_isolated") is True
+                and report.get("mysql_verified") is True
+                and report.get("isolation_nonce") == isolation_nonce
+                and isinstance(snap_bounds, dict)
+                and int(snap_bounds.get("total_columns_audited", 0)) == 53
+                and bool(b1)
+                and snap_bounds.get("boundary_2_replay_sha256") == b1
+                and snap_bounds.get("boundary_3_stale_sha256") == b1
+                and snap_bounds.get("boundary_4_reload_sha256") == b1
+                and isinstance(init_state, dict)
+                and init_state.get("ok") is True
+                and int(init_state.get("decisoes_rows_validated", 0)) >= 1
+                and int(init_state.get("respostas_rows_validated", 0)) >= 1
+                and int(init_state.get("outbox_rows_validated", 0)) >= 1
+                and report.get("contract") == F05_CONTRACT
+                and report.get("supervisor_sha256") == TRUSTED_F05_SUPERVISOR_SHA256
+                and report.get("worker_sha256") == TRUSTED_F05_WORKER_SHA256
+                and report.get("fixtures_sha256") == TRUSTED_F05_FIXTURES_SHA256
+                and report.get("aux_manifest_sha256") == TRUSTED_F05_AUX_MANIFEST_SHA256
+                and int(report.get("checks_passed", 0)) == EXPECTED_F05_CHECKS_TOTAL
+                and int(report.get("checks_total", 0)) == EXPECTED_F05_CHECKS_TOTAL
+            )
+
+            mysql_iso_ok = (
+                isinstance(mysql_iso, dict)
+                and mysql_iso.get("isolation_nonce") == isolation_nonce
+                and mysql_iso.get("dml_connection_ok") is True
+                and mysql_iso.get("worker_grants_allowlist_ok") is True
+                and mysql_iso.get("worker_db_catalog_allowlist_ok") is True
+                and mysql_iso.get("worker_global_privs_absent") is True
+                and mysql_iso.get("worker_dynamic_privs_absent") is True
+                and mysql_iso.get("worker_roles_absent") is True
+                and mysql_iso.get("worker_grant_option_absent") is True
+                and mysql_iso.get("worker_extra_object_privs_absent") is True
+                and mysql_iso.get("mysql_ddl_denied") is True
+                and mysql_iso.get("mysql_sys_denied") is True
+                and mysql_iso.get("probe_inconclusive") is False
+                and isinstance(mysql_iso.get("account_inventory"), list)
+            )
+
+            os_iso_ok = True
+            if require_os_isolation:
+                os_iso_ok = (
+                    isinstance(os_iso, dict)
+                    and os_iso.get("isolation_nonce") == isolation_nonce
+                    and isinstance(os_iso.get("supervisor_uid"), int)
+                    and isinstance(os_iso.get("worker_uid"), int)
+                    and os_iso.get("worker_uid") > 0
+                    and os_iso.get("worker_uid") != os_iso.get("supervisor_uid")
+                    and os_iso.get("worker_user") == expected_worker_user
+                    and os_iso.get("has_tokens") is False
+                    and os_iso.get("trusted_write_denied") is True
+                    and os_iso.get("trusted_chmod_denied") is True
+                    and os_iso.get("staging_write_denied") is True
+                    and os_iso.get("staging_chmod_denied") is True
+                    and os_iso.get("admin_socket_denied") is True
+                    and isinstance(mysql_iso, dict)
+                    and mysql_iso.get("admin_socket_used") is True
+                    and mysql_iso.get("admin_socket_path") == admin_sock
+                    and mysql_iso.get("admin_socket_dir_mode") == "0700"
+                    and mysql_iso.get("admin_socket_worker_denied") is True
+                    and mysql_iso.get("non_localhost_admin_accounts_absent") is True
+                    and mysql_iso.get("tcp_admin_auth_refused") is True
+                )
+
+            if not (basic_ok and mysql_iso_ok and os_iso_ok):
                 raise SystemExit(
-                    f"F05 behavioral verification failed: {report.get('error') or report.get('failures')}"
+                    f"F05 behavioral/isolation verification failed (basic={basic_ok}, mysql_iso={mysql_iso_ok}, os_iso={os_iso_ok}): "
+                    f"{report.get('error') or report.get('failures')}"
                 )
 
             pkg_sha_after = file_sha256(tar_path)
@@ -305,7 +364,31 @@ def verify_f05_payload(
             return {
                 "contract": F05_CONTRACT,
                 "supervisor_isolated": True,
-                "os_isolation": report.get("os_isolation"),
+                "isolation_nonce": isolation_nonce,
+                "os_isolation": os_iso,
+                "mysql_isolation": {
+                    "dml_connection_ok": mysql_iso["dml_connection_ok"],
+                    "worker_grants_allowlist_ok": mysql_iso["worker_grants_allowlist_ok"],
+                    "worker_db_catalog_allowlist_ok": mysql_iso["worker_db_catalog_allowlist_ok"],
+                    "worker_global_privs_absent": mysql_iso["worker_global_privs_absent"],
+                    "worker_dynamic_privs_absent": mysql_iso["worker_dynamic_privs_absent"],
+                    "worker_roles_absent": mysql_iso["worker_roles_absent"],
+                    "worker_grant_option_absent": mysql_iso["worker_grant_option_absent"],
+                    "mysql_ddl_denied": mysql_iso["mysql_ddl_denied"],
+                    "mysql_sys_denied": mysql_iso["mysql_sys_denied"],
+                    "probe_inconclusive": mysql_iso["probe_inconclusive"],
+                    "admin_socket_used": mysql_iso["admin_socket_used"],
+                    "admin_socket_dir_mode": mysql_iso["admin_socket_dir_mode"],
+                    "admin_socket_worker_denied": mysql_iso["admin_socket_worker_denied"],
+                    "non_localhost_admin_accounts_absent": mysql_iso["non_localhost_admin_accounts_absent"],
+                    "tcp_admin_auth_refused": mysql_iso["tcp_admin_auth_refused"],
+                },
+                "initial_state_validation": {
+                    "ok": init_state["ok"],
+                    "decisoes_rows_validated": init_state["decisoes_rows_validated"],
+                    "respostas_rows_validated": init_state["respostas_rows_validated"],
+                    "outbox_rows_validated": init_state["outbox_rows_validated"],
+                },
                 "mysql_least_privilege_user": True,
                 "mysql_verified": True,
                 "snapshot_boundaries": snap_bounds,
@@ -319,7 +402,7 @@ def verify_f05_payload(
                 "checks_total": report["checks_total"],
             }
     finally:
-        drop_least_privilege_worker_db_user(php_bin, sup_env, w_db_user)
+        drop_least_privilege_worker_db_user(php_bin, sup_env, w_db_user, w_db_host)
 
 
 def main():

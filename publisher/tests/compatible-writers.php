@@ -191,9 +191,10 @@ $f05Fixtures = __DIR__ . '/f05-saves.json';
 $f05AuxManifest = __DIR__ . '/f05-aux-manifest.json';
 $f05WorkerDbUser = 'f05_ci_' . bin2hex(random_bytes(4));
 $f05WorkerDbPass = bin2hex(random_bytes(16));
-$db->exec("DROP USER IF EXISTS '{$f05WorkerDbUser}'@'127.0.0.1'");
-$db->exec("CREATE USER '{$f05WorkerDbUser}'@'127.0.0.1' IDENTIFIED BY '{$f05WorkerDbPass}'");
-$db->exec("GRANT SELECT, INSERT, UPDATE, DELETE ON `rumo_compatible_synthetic`.* TO '{$f05WorkerDbUser}'@'127.0.0.1'");
+$f05WorkerDbHost = getenv('DB_WORKER_HOST') ?: '%';
+$db->exec("DROP USER IF EXISTS '{$f05WorkerDbUser}'@'{$f05WorkerDbHost}'");
+$db->exec("CREATE USER '{$f05WorkerDbUser}'@'{$f05WorkerDbHost}' IDENTIFIED BY '{$f05WorkerDbPass}'");
+$db->exec("GRANT SELECT, INSERT, UPDATE, DELETE ON `rumo_compatible_synthetic`.* TO '{$f05WorkerDbUser}'@'{$f05WorkerDbHost}'");
 $db->exec('FLUSH PRIVILEGES');
 try {
     [$f05Code, $f05Result] = runFixtureProcess(
@@ -211,7 +212,7 @@ try {
         'F05 behavioral contract / native MySQL'
     );
 } finally {
-    $db->exec("DROP USER IF EXISTS '{$f05WorkerDbUser}'@'127.0.0.1'");
+    $db->exec("DROP USER IF EXISTS '{$f05WorkerDbUser}'@'{$f05WorkerDbHost}'");
 }
 ck(
     $f05Code === 0
@@ -219,10 +220,12 @@ ck(
     && ($f05Result['supervisor_isolated'] ?? false) === true
     && ($f05Result['contract'] ?? '') === 'rumo10-discipline-f05-v1'
     && ($f05Result['mysql_verified'] ?? false) === true
+    && ($f05Result['initial_state_validation']['ok'] ?? false) === true
+    && ($f05Result['mysql_isolation']['worker_grants_allowlist_ok'] ?? false) === true
     && (int)($f05Result['snapshot_boundaries']['total_columns_audited'] ?? 0) === 53
-    && (int)($f05Result['checks_passed'] ?? 0) === 12
-    && (int)($f05Result['checks_total'] ?? 0) === 12,
-    'F05 isolated supervisor+worker approved all 12 semantic controls (53 columns, 4 boundaries) in native MySQL'
+    && (int)($f05Result['checks_passed'] ?? 0) === 13
+    && (int)($f05Result['checks_total'] ?? 0) === 13,
+    'F05 isolated supervisor+worker approved all 13 semantic & isolation controls (53 columns, 4 boundaries) in native MySQL'
 );
 
 echo json_encode(['passed'=>count($checks),'checks'=>$checks,'contract'=>'rumo10-development-v3',

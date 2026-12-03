@@ -15,7 +15,7 @@ declare(strict_types=1);
 $opts = getopt('', [
     'target:', 'fixtures:', 'worker:', 'aux-manifest:', 'aux-root:',
     'mysql', 'timeout:', 'worker-user:', 'require-os-isolation',
-    'worker-db-user:', 'worker-db-pass:',
+    'worker-db-user:', 'worker-db-pass:', 'isolation-nonce:',
 ]);
 $target = isset($opts['target']) ? realpath((string)$opts['target']) : false;
 $fixturesPath = isset($opts['fixtures']) ? realpath((string)$opts['fixtures']) : realpath(__DIR__ . '/f05-saves.json');
@@ -28,6 +28,9 @@ $workerUser = isset($opts['worker-user']) ? trim((string)$opts['worker-user']) :
 $requireOsIsolation = array_key_exists('require-os-isolation', $opts);
 $workerDbUser = isset($opts['worker-db-user']) ? (string)$opts['worker-db-user'] : '';
 $workerDbPass = isset($opts['worker-db-pass']) ? (string)$opts['worker-db-pass'] : '';
+$isolationNonce = isset($opts['isolation-nonce']) && trim((string)$opts['isolation-nonce']) !== ''
+    ? trim((string)$opts['isolation-nonce'])
+    : bin2hex(random_bytes(16));
 
 function canonicalSha(string $path): string {
     return hash('sha256', str_replace("\r\n", "\n", (string)file_get_contents($path)));
@@ -209,6 +212,168 @@ function runWorkerPhase(array $phpCmd, array $sanitizedEnv, int $timeoutSec, str
         throw new RuntimeException("Worker isolado falhou: {$err}");
     }
     return $data;
+}
+
+/**
+ * Auxiliares de validação semântica independente (P1-01 / C4) e inventário MySQL (P1-02 / C4).
+ */
+function parseUtcTimestamp(mixed $ts): ?float {
+    if (!is_string($ts) || !preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,6})?$/', $ts)) {
+        return null;
+    }
+    try {
+        $dt = new DateTimeImmutable($ts, new DateTimeZone('UTC'));
+        return (float)$dt->format('U.u');
+    } catch (Throwable) {
+        return null;
+    }
+}
+
+function isUuidV4(mixed $v): bool {
+    return is_string($v) && preg_match('/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i', $v) === 1;
+}
+
+function isHex64(mixed $v): bool {
+    return is_string($v) && preg_match('/^[0-9a-f]{64}$/', $v) === 1;
+}
+
+function isValidEngineCommit(mixed $v): bool {
+    return is_string($v) && preg_match('/^([0-9a-f]{40}|desconhecido)$/', $v) === 1;
+}
+
+function auditMysqlAccountInventory(PDO $supPdo, string $workerDbUser, string $dbName): array {
+    $systemUsers = ['mysql.infoschema', 'mysql.session', 'mysql.sys'];
+    $userRows = $supPdo->query('SELECT * FROM mysql.user ORDER BY User, Host')->fetchAll(PDO::FETCH_ASSOC);
+    $dbRows = $supPdo->query('SELECT * FROM mysql.db ORDER BY User, Host, Db')->fetchAll(PDO::FETCH_ASSOC);
+    $globalGrantRows = [];
+    try {
+        $globalGrantRows = $supPdo->query('SELECT USER, HOST, PRIV, WITH_GRANT_OPTION FROM mysql.global_grants ORDER BY USER, HOST, PRIV')->fetchAll(PDO::FETCH_ASSOC);
+    } catch (Throwable) {
+        // MySQL 8.0 sempre possui mysql.global_grants
+    }
+    $roleEdgeRows = [];
+    try {
+        $roleEdgeRows = $supPdo->query('SELECT FROM_USER, FROM_HOST, TO_USER, TO_HOST, WITH_ADMIN_OPTION FROM mysql.role_edges ORDER BY TO_USER, TO_HOST, FROM_USER')->fetchAll(PDO::FETCH_ASSOC);
+    } catch (Throwable) {
+    }
+
+    $tblPrivStmt = $supPdo->prepare('SELECT COUNT(*) FROM mysql.tables_priv WHERE User = ?');
+    $tblPrivStmt->execute([$workerDbUser]);
+    $colPrivStmt = $supPdo->prepare('SELECT COUNT(*) FROM mysql.columns_priv WHERE User = ?');
+    $colPrivStmt->execute([$workerDbUser]);
+    $procPrivStmt = $supPdo->prepare('SELECT COUNT(*) FROM mysql.procs_priv WHERE User = ?');
+    $procPrivStmt->execute([$workerDbUser]);
+    $workerExtraObjectPrivs = (int)$tblPrivStmt->fetchColumn() + (int)$colPrivStmt->fetchColumn() + (int)$procPrivStmt->fetchColumn();
+
+    $sanitizedAccounts = [];
+    $nonLocalhostAdminAccounts = [];
+    $workerStaticGlobalPrivs = [];
+    $workerDynamicGlobalPrivs = [];
+    $workerRoles = [];
+    $workerGrantOptionFound = false;
+    $workerDbGrants = [];
+
+    foreach ($userRows as $u) {
+        $uName = (string)($u['User'] ?? '');
+        $uHost = (string)($u['Host'] ?? '');
+        if (in_array($uName, $systemUsers, true)) {
+            continue;
+        }
+        if (($u['account_locked'] ?? 'N') === 'Y') {
+            continue;
+        }
+        $staticPrivs = [];
+        foreach ($u as $col => $val) {
+            if (str_ends_with((string)$col, '_priv') && $val === 'Y') {
+                $staticPrivs[] = $col;
+            }
+        }
+        sort($staticPrivs);
+
+        $dynPrivs = [];
+        foreach ($globalGrantRows as $gg) {
+            if (($gg['USER'] ?? '') === $uName && ($gg['HOST'] ?? '') === $uHost) {
+                $dynPrivs[] = (string)$gg['PRIV'] . (($gg['WITH_GRANT_OPTION'] ?? 'N') === 'Y' ? ':GRANT_OPTION' : '');
+                if ($uName === $workerDbUser && ($gg['WITH_GRANT_OPTION'] ?? 'N') === 'Y') {
+                    $workerGrantOptionFound = true;
+                }
+            }
+        }
+        $roles = [];
+        foreach ($roleEdgeRows as $re) {
+            if (($re['TO_USER'] ?? '') === $uName && ($re['TO_HOST'] ?? '') === $uHost) {
+                $roles[] = (string)$re['FROM_USER'] . '@' . (string)$re['FROM_HOST'];
+            }
+        }
+        $acctDbGrants = [];
+        foreach ($dbRows as $dr) {
+            if (($dr['User'] ?? '') === $uName && ($dr['Host'] ?? '') === $uHost) {
+                $dPrivs = [];
+                foreach ($dr as $col => $val) {
+                    if (str_ends_with((string)$col, '_priv') && $val === 'Y') {
+                        $dPrivs[] = $col;
+                    }
+                }
+                sort($dPrivs);
+                $acctDbGrants[] = ['db' => (string)$dr['Db'], 'privs' => $dPrivs];
+                if ($uName === $workerDbUser && in_array('Grant_priv', $dPrivs, true)) {
+                    $workerGrantOptionFound = true;
+                }
+            }
+        }
+
+        $isWorker = ($uName === $workerDbUser);
+        if ($isWorker) {
+            $workerStaticGlobalPrivs = array_merge($workerStaticGlobalPrivs, $staticPrivs);
+            $workerDynamicGlobalPrivs = array_merge($workerDynamicGlobalPrivs, $dynPrivs);
+            $workerRoles = array_merge($workerRoles, $roles);
+            if (in_array('Grant_priv', $staticPrivs, true)) {
+                $workerGrantOptionFound = true;
+            }
+            $workerDbGrants = array_merge($workerDbGrants, $acctDbGrants);
+        } elseif ($uHost !== 'localhost') {
+            $hasPrivilegedAccess = ($staticPrivs !== [] || $dynPrivs !== [] || $roles !== [] || $acctDbGrants !== []);
+            if ($hasPrivilegedAccess) {
+                $nonLocalhostAdminAccounts[] = [
+                    'user' => $uName,
+                    'host' => $uHost,
+                    'plugin' => (string)($u['plugin'] ?? ''),
+                    'static_global_privs_count' => count($staticPrivs),
+                    'dynamic_global_privs_count' => count($dynPrivs),
+                    'roles_count' => count($roles),
+                    'db_grants_count' => count($acctDbGrants),
+                ];
+            }
+        }
+
+        $sanitizedAccounts[] = [
+            'user' => $uName,
+            'host' => $uHost,
+            'plugin' => (string)($u['plugin'] ?? ''),
+            'is_worker' => $isWorker,
+            'static_global_privs' => $staticPrivs,
+            'dynamic_global_privs' => $dynPrivs,
+            'roles' => $roles,
+            'db_grants' => $acctDbGrants,
+        ];
+    }
+
+    $expectedDmlCols = ['Delete_priv', 'Insert_priv', 'Select_priv', 'Update_priv'];
+    $workerDbCatalogOk = (count($workerDbGrants) === 1)
+        && (str_replace('\_', '_', $workerDbGrants[0]['db']) === $dbName)
+        && ($workerDbGrants[0]['privs'] === $expectedDmlCols);
+
+    return [
+        'account_inventory' => $sanitizedAccounts,
+        'non_localhost_admin_accounts' => $nonLocalhostAdminAccounts,
+        'non_localhost_admin_accounts_absent' => ($nonLocalhostAdminAccounts === []),
+        'worker_global_privs_absent' => ($workerStaticGlobalPrivs === []),
+        'worker_dynamic_privs_absent' => ($workerDynamicGlobalPrivs === []),
+        'worker_roles_absent' => ($workerRoles === []),
+        'worker_grant_option_absent' => (!$workerGrantOptionFound),
+        'worker_extra_object_privs_absent' => ($workerExtraObjectPrivs === 0),
+        'worker_db_catalog_allowlist_ok' => $workerDbCatalogOk,
+    ];
 }
 
 /**
@@ -484,12 +649,15 @@ try {
     );
 
     // -------------------------------------------------------------------------
-    // FASES MYSQL CONTROLADAS PELO SUPERVISOR (Unidades A e B — C3)
+    // FASES MYSQL CONTROLADAS PELO SUPERVISOR (Unidades A e B — C4)
     // - Zero fallback administrativo: --worker-db-user obrigatório, efêmero e != admin/root
-    // - Suporte a DB_ADMIN_SOCKET (socket Unix protegido 0700) obrigatório sob --require-os-isolation
-    // - 4 fronteiras completas (init, replay, stale, reload) cobrindo todas as 53 colunas
+    // - Inventário completo de contas/privilégios + allowlist estrita + sonda ativa de isolamento (F05-13)
+    // - 4 fronteiras completas (init, replay, stale, reload) cobrindo todas as 53 colunas (F05-09)
+    // - Validação semântica independente do estado operacional inicial na Fronteira 1 (F05-10)
     // -------------------------------------------------------------------------
     $snapshotSummary = null;
+    $mysqlIsolationInfo = null;
+    $initialStateValidation = null;
     if ($runMysql) {
         $dbHost = (string)(getenv('DB_HOST') ?: '');
         $dbPort = (string)(getenv('DB_PORT') ?: '3306');
@@ -505,16 +673,20 @@ try {
         if ($workerDbUser === '' || strtolower($workerDbUser) === 'root' || $workerDbUser === $supDbUser) {
             supFail('Credencial DML efêmera distinta (--worker-db-user) obrigatória; fallback administrativo recusado');
         }
+        $adminSocketDirMode = null;
+        $adminSocketWorkerDenied = null;
         if ($requireOsIsolation) {
             if ($adminSocket === '' || !file_exists($adminSocket)) {
                 supFail('Socket Unix administrativo protegido (DB_ADMIN_SOCKET) obrigatório sob --require-os-isolation');
             }
             $sockDirPerms = fileperms(dirname($adminSocket)) & 0777;
+            $adminSocketDirMode = sprintf('%04o', $sockDirPerms);
             if ($sockDirPerms !== 0700) {
-                supFail(sprintf('Diretório do socket administrativo deve ter permissão 0700 (obtido %04o)', $sockDirPerms));
+                supFail("Diretório do socket administrativo deve ter permissão 0700 (obtido {$adminSocketDirMode})");
             }
             $sockProbe = runRawProcess(['sudo', '-n', '-u', $workerUser, '--', 'test', '-r', $adminSocket], ['PATH' => '/usr/bin:/bin'], 10);
-            if ($sockProbe[0] === 0) {
+            $adminSocketWorkerDenied = ($sockProbe[0] !== 0);
+            if (!$adminSocketWorkerDenied) {
                 supFail('Worker tem permissão de leitura no socket administrativo MySQL — violação de isolamento');
             }
         }
@@ -534,11 +706,6 @@ try {
         );
         $supPdo->exec("SET time_zone = '+00:00'");
 
-        $email = 'f05-sup-' . bin2hex(random_bytes(5)) . '@example.invalid';
-        $supPdo->prepare('INSERT INTO rumo10_contas(email,senha_hash) VALUES(?,?)')
-            ->execute([$email, password_hash('isolated-only', PASSWORD_DEFAULT)]);
-        $accountId = (int)$supPdo->lastInsertId();
-
         // Worker recebe EXCLUSIVAMENTE a credencial DML efêmera via TCP 127.0.0.1 (sem DB_ADMIN_SOCKET)
         $workerDbEnv = $sanitizedEnv;
         $workerDbEnv['DB_HOST'] = $dbHost;
@@ -547,13 +714,120 @@ try {
         $workerDbEnv['DB_USERNAME'] = $workerDbUser;
         $workerDbEnv['DB_PASSWORD'] = $workerDbPass;
 
+        // FASE DE ISOLAMENTO (P1-02 / F05-13): inventário MySQL do supervisor + sonda ativa do worker
+        $inventory = auditMysqlAccountInventory($supPdo, $workerDbUser, $dbName);
+        $probeCmd = [
+            PHP_BINARY, $workerScriptCopy, '--phase', 'probe-isolation',
+            '--isolation-nonce', $isolationNonce,
+            '--probe-trusted-path', $workerPath,
+            '--probe-staging-path', $workerFixtures,
+            '--probe-admin-user', $supDbUser,
+        ];
+        if ($adminSocket !== '') {
+            $probeCmd[] = '--probe-admin-socket';
+            $probeCmd[] = $adminSocket;
+        }
+        $probeRes = runWorkerPhase($probeCmd, $workerDbEnv, $timeoutSec, $workerUser);
+        $probe = is_array($probeRes['probe'] ?? null) ? $probeRes['probe'] : [];
+
+        if ($osIsolationInfo !== null) {
+            $osIsolationInfo['isolation_nonce'] = $isolationNonce;
+            $osIsolationInfo['has_tokens'] = ($probe['has_tokens'] ?? true) === true;
+            $osIsolationInfo['trusted_write_denied'] = ($probe['can_write_trusted'] ?? true) === false;
+            $osIsolationInfo['trusted_chmod_denied'] = ($probe['can_chmod_trusted'] ?? true) === false;
+            $osIsolationInfo['staging_write_denied'] = ($probe['can_write_staging'] ?? true) === false;
+            $osIsolationInfo['staging_chmod_denied'] = ($probe['can_chmod_staging'] ?? true) === false;
+            $osIsolationInfo['admin_socket_denied'] = ($probe['admin_socket_denied'] ?? false) === true;
+        }
+
+        $mysqlIsolationInfo = [
+            'isolation_nonce' => $isolationNonce,
+            'dml_connection_ok' => ($probe['dml_connection_ok'] ?? false) === true,
+            'worker_grants_allowlist_ok' => ($probe['worker_grants_allowlist_ok'] ?? false) === true,
+            'worker_grants_violations' => is_array($probe['worker_grants_violations'] ?? null) ? $probe['worker_grants_violations'] : [],
+            'worker_db_catalog_allowlist_ok' => $inventory['worker_db_catalog_allowlist_ok'],
+            'worker_global_privs_absent' => $inventory['worker_global_privs_absent'],
+            'worker_dynamic_privs_absent' => $inventory['worker_dynamic_privs_absent'],
+            'worker_roles_absent' => $inventory['worker_roles_absent'],
+            'worker_grant_option_absent' => $inventory['worker_grant_option_absent'],
+            'worker_extra_object_privs_absent' => $inventory['worker_extra_object_privs_absent'],
+            'mysql_ddl_denied' => ($probe['mysql_ddl_denied'] ?? false) === true,
+            'mysql_sys_denied' => ($probe['mysql_sys_denied'] ?? false) === true,
+            'probe_inconclusive' => ($probe['probe_inconclusive'] ?? true) === true,
+            'admin_socket_used' => ($adminSocket !== ''),
+            'admin_socket_path' => ($adminSocket !== '' ? $adminSocket : null),
+            'admin_socket_dir_mode' => $adminSocketDirMode,
+            'admin_socket_worker_denied' => $adminSocketWorkerDenied,
+            'non_localhost_admin_accounts_absent' => $inventory['non_localhost_admin_accounts_absent'],
+            'non_localhost_admin_accounts' => $inventory['non_localhost_admin_accounts'],
+            'tcp_admin_auth_refused' => ($probe['tcp_admin_auth_refused'] ?? false) === true,
+            'tcp_admin_probe_codes' => is_array($probe['tcp_admin_probe_codes'] ?? null) ? $probe['tcp_admin_probe_codes'] : [],
+            'account_inventory' => $inventory['account_inventory'],
+        ];
+
+        $f13Ok = ($probe['isolation_nonce'] ?? '') === $isolationNonce
+            && ($probe['has_tokens'] ?? true) === false
+            && $mysqlIsolationInfo['dml_connection_ok']
+            && $mysqlIsolationInfo['worker_grants_allowlist_ok']
+            && $mysqlIsolationInfo['worker_db_catalog_allowlist_ok']
+            && $mysqlIsolationInfo['worker_global_privs_absent']
+            && $mysqlIsolationInfo['worker_dynamic_privs_absent']
+            && $mysqlIsolationInfo['worker_roles_absent']
+            && $mysqlIsolationInfo['worker_grant_option_absent']
+            && $mysqlIsolationInfo['worker_extra_object_privs_absent']
+            && $mysqlIsolationInfo['mysql_ddl_denied']
+            && $mysqlIsolationInfo['mysql_sys_denied']
+            && !$mysqlIsolationInfo['probe_inconclusive'];
+
+        if ($requireOsIsolation) {
+            $f13Ok = $f13Ok
+                && $mysqlIsolationInfo['admin_socket_used']
+                && $mysqlIsolationInfo['admin_socket_dir_mode'] === '0700'
+                && $mysqlIsolationInfo['admin_socket_worker_denied'] === true
+                && ($probe['admin_socket_denied'] ?? false) === true
+                && $mysqlIsolationInfo['non_localhost_admin_accounts_absent']
+                && $mysqlIsolationInfo['tcp_admin_auth_refused'] === true
+                && is_array($osIsolationInfo)
+                && $osIsolationInfo['trusted_write_denied'] === true
+                && $osIsolationInfo['trusted_chmod_denied'] === true
+                && $osIsolationInfo['staging_write_denied'] === true
+                && $osIsolationInfo['staging_chmod_denied'] === true;
+        }
+
+        supCheck(
+            $f13Ok,
+            'F05-13',
+            'Isolamento administrativo MySQL, inventário de contas e allowlist estrita de privilégios efetivos :: ' . json_encode([
+                'dml_connection_ok' => $mysqlIsolationInfo['dml_connection_ok'],
+                'worker_grants_allowlist_ok' => $mysqlIsolationInfo['worker_grants_allowlist_ok'],
+                'worker_db_catalog_allowlist_ok' => $mysqlIsolationInfo['worker_db_catalog_allowlist_ok'],
+                'worker_global_privs_absent' => $mysqlIsolationInfo['worker_global_privs_absent'],
+                'worker_dynamic_privs_absent' => $mysqlIsolationInfo['worker_dynamic_privs_absent'],
+                'worker_roles_absent' => $mysqlIsolationInfo['worker_roles_absent'],
+                'worker_grant_option_absent' => $mysqlIsolationInfo['worker_grant_option_absent'],
+                'mysql_ddl_denied' => $mysqlIsolationInfo['mysql_ddl_denied'],
+                'mysql_sys_denied' => $mysqlIsolationInfo['mysql_sys_denied'],
+                'probe_inconclusive' => $mysqlIsolationInfo['probe_inconclusive'],
+                'non_localhost_admin_accounts_absent' => $mysqlIsolationInfo['non_localhost_admin_accounts_absent'],
+                'tcp_admin_auth_refused' => $mysqlIsolationInfo['tcp_admin_auth_refused'],
+                'require_os_isolation' => $requireOsIsolation,
+            ])
+        );
+
+        $email = 'f05-sup-' . bin2hex(random_bytes(5)) . '@example.invalid';
+        $supPdo->prepare('INSERT INTO rumo10_contas(email,senha_hash) VALUES(?,?)')
+            ->execute([$email, password_hash('isolated-only', PASSWORD_DEFAULT)]);
+        $accountId = (int)$supPdo->lastInsertId();
+
         // FASE 1: criação + comandos originais até finalizar partida
+        $initWindowStart = microtime(true);
         $initRes = runWorkerPhase(
             [PHP_BINARY, $workerScriptCopy, '--target', $workerTarget, '--phase', 'mysql-init', '--account-id', (string)$accountId],
             $workerDbEnv,
             $timeoutSec,
             $workerUser
         );
+        $initWindowEnd = microtime(true);
         $dbObs = $initRes['mysql_init'] ?? [];
         $careerId = (int)($dbObs['career_id'] ?? 0);
         $idxDb = (int)($dbObs['match_index'] ?? -1);
@@ -704,35 +978,79 @@ try {
             'Imutabilidade integral das 53 colunas das 5 tabelas nas 4 fronteiras (original, replay, stale, reload) :: ' . json_encode($f09Detail)
         );
 
-        // F05-10: Validação semântica integral de rumo10_decisoes, rumo10_f01_respostas e rumo10_f01_outbox (Snapshot #1)
+        // F05-10: Validação semântica independente do estado operacional inicial na Fronteira 1 (P1-01 / C4)
+        $expectedAdvanceReqHash = hash('sha256', json_encode(['advance', []], JSON_THROW_ON_ERROR));
+        $winMin = $initWindowStart - 10.0;
+        $winMax = $initWindowEnd + 10.0;
+
         $decRows = $snapOriginal['tables']['rumo10_decisoes'];
         $decKeys = array_column($decRows, 'chave');
         $decNoDup = count($decKeys) === count(array_unique($decKeys));
-        $decFirstRes = isset($decRows[0]['resultado_json']) ? json_decode((string)$decRows[0]['resultado_json'], true) : null;
-        $decFirstOk = isset($decRows[0])
-            && ($decRows[0]['comando'] ?? '') === 'advance'
-            && ($decRows[0]['chave'] ?? '') === ($commandKeys[0] ?? null)
-            && (int)$decRows[0]['versao_anterior'] === $initialVersion
-            && is_array($decFirstRes);
-        $decExactCount = count($decRows) === $expectedSteps;
+        $decExactCount = count($decRows) === $expectedSteps && $expectedSteps >= 1;
+        $decByKey = [];
+        $decAllOk = $decExactCount;
+        $decErrors = [];
+        foreach ($decRows as $i => $dRow) {
+            $dKey = (string)($dRow['chave'] ?? '');
+            $dRes = isset($dRow['resultado_json']) ? json_decode((string)$dRow['resultado_json'], true) : null;
+            $dCreatedTs = parseUtcTimestamp($dRow['created_at'] ?? null);
+            $okRow = (int)($dRow['carreira_id'] ?? 0) === $careerId
+                && isHex64($dKey)
+                && $dKey === ($commandKeys[$i] ?? null)
+                && ($dRow['comando'] ?? '') === 'advance'
+                && ($dRow['request_hash'] ?? '') === $expectedAdvanceReqHash
+                && (int)($dRow['versao_anterior'] ?? -1) === ($initialVersion + $i)
+                && is_string($dRow['regras'] ?? null) && trim((string)$dRow['regras']) !== ''
+                && is_array($dRes) && isset($dRes['before'], $dRes['after'])
+                && $dCreatedTs !== null;
+            if (!$okRow) {
+                $decAllOk = false;
+                $decErrors[] = "dec_row_{$i}";
+            }
+            $decByKey[$dKey] = $dRow;
+        }
 
         $respRows = $snapOriginal['tables']['rumo10_f01_respostas'];
         $respKeys = array_column($respRows, 'chave');
         $respUids = array_column($respRows, 'command_uid');
         $respNoDup = count($respKeys) === count(array_unique($respKeys))
             && count($respUids) === count(array_unique($respUids));
-        $respExactCount = count($respRows) === $expectedSteps;
-        $firstRespBody = isset($respRows[0]['resposta_json']) ? json_decode((string)$respRows[0]['resposta_json'], true) : null;
-        $respFirstOk = isset($respRows[0])
-            && ($respRows[0]['chave'] ?? '') === ($commandKeys[0] ?? null)
-            && (int)$respRows[0]['versao_anterior'] === $initialVersion
-            && (int)$respRows[0]['versao_resultante'] === ($initialVersion + 1)
-            && is_array($firstRespBody)
-            && (int)($firstRespBody['contract_version'] ?? 0) === 1
-            && (int)($firstRespBody['carreira_id'] ?? 0) === $careerId
-            && ($firstRespBody['command_uid'] ?? '') === ($respRows[0]['command_uid'] ?? '')
-            && (int)($firstRespBody['versao_resultante'] ?? -1) === ($initialVersion + 1)
-            && is_array($firstRespBody['game_state'] ?? null);
+        $respExactCount = count($respRows) === $expectedSteps && $expectedSteps >= 1;
+        $respByKey = [];
+        $respAllOk = $respExactCount;
+        $respErrors = [];
+        foreach ($respRows as $i => $rRow) {
+            $rKey = (string)($rRow['chave'] ?? '');
+            $rBody = isset($rRow['resposta_json']) ? json_decode((string)$rRow['resposta_json'], true) : null;
+            $rRecvTs = parseUtcTimestamp($rRow['received_at_utc'] ?? null);
+            $rPersTs = parseUtcTimestamp($rRow['persisted_at_utc'] ?? null);
+            $linkedDec = $decByKey[$rKey] ?? null;
+            $expectedPrevVer = is_array($linkedDec) ? (int)$linkedDec['versao_anterior'] : -999;
+            $okRow = (int)($rRow['carreira_id'] ?? 0) === $careerId
+                && isHex64($rKey)
+                && is_array($linkedDec)
+                && isUuidV4($rRow['command_uid'] ?? null)
+                && ($rRow['request_hash'] ?? '') === $expectedAdvanceReqHash
+                && (int)($rRow['versao_anterior'] ?? -1) === $expectedPrevVer
+                && (int)($rRow['versao_resultante'] ?? -1) === ($expectedPrevVer + 1)
+                && (int)($rRow['contract_version'] ?? 0) === 1
+                && $rRecvTs !== null && $rPersTs !== null
+                && $rRecvTs >= $winMin && $rRecvTs <= $winMax
+                && $rPersTs >= $winMin && $rPersTs <= $winMax
+                && $rPersTs >= ($rRecvTs - 1.0)
+                && is_array($rBody)
+                && (int)($rBody['contract_version'] ?? 0) === 1
+                && (int)($rBody['carreira_id'] ?? 0) === $careerId
+                && ($rBody['command_uid'] ?? '') === ($rRow['command_uid'] ?? '')
+                && (int)($rBody['versao_anterior'] ?? -1) === $expectedPrevVer
+                && (int)($rBody['versao_resultante'] ?? -1) === ($expectedPrevVer + 1)
+                && is_array($rBody['game_state'] ?? null);
+            if (!$okRow) {
+                $respAllOk = false;
+                $respErrors[] = "resp_row_{$i}";
+            }
+            $respByKey[$rKey] = $rRow;
+        }
 
         $lastRespRow = $respRows !== [] ? $respRows[count($respRows) - 1] : null;
         $lastRespBody = is_array($lastRespRow) ? json_decode((string)$lastRespRow['resposta_json'], true) : null;
@@ -744,10 +1062,6 @@ try {
         $respLastOk = is_array($lastRespRow)
             && (int)$lastRespRow['versao_resultante'] === $finalVersion
             && is_array($lastRespBody)
-            && (int)($lastRespBody['contract_version'] ?? 0) === 1
-            && (int)($lastRespBody['carreira_id'] ?? 0) === $careerId
-            && ($lastRespBody['command_uid'] ?? '') === ($lastRespRow['command_uid'] ?? '')
-            && (int)($lastRespBody['versao_resultante'] ?? -1) === $finalVersion
             && (int)($lastRespState['id'] ?? 0) === $careerId
             && (int)($lastRespState['version'] ?? -1) === $finalVersion
             && ($lastRespMatch['status'] ?? '') === 'finalizada'
@@ -755,69 +1069,164 @@ try {
             && $lastRespMins === $uniOnFieldMins
             && count(array_filter($lastRespMins, static fn(int $m): bool => $m === $redMinDb)) === 2;
 
+        // Validação semântica independente de TODAS as linhas de rumo10_f01_outbox (sem drainer executado)
         $outRows = $snapOriginal['tables']['rumo10_f01_outbox'];
         $outKeys = array_column($outRows, 'chave');
         $outUids = array_column($outRows, 'command_uid');
         $outNoDup = count($outKeys) === count(array_unique($outKeys))
             && count($outUids) === count(array_unique($outUids));
-        $outSemanticOk = false;
-        foreach ($outRows as $oRow) {
+        $outCardinalityOk = count($outRows) >= 1 && count($outRows) <= count($respRows);
+        $outSemanticOk = $outCardinalityOk;
+        $outErrors = [];
+        foreach ($outRows as $oi => $oRow) {
+            $oKey = (string)($oRow['chave'] ?? '');
+            $linkedDec = $decByKey[$oKey] ?? null;
+            $linkedResp = $respByKey[$oKey] ?? null;
+            $oRecvTs = parseUtcTimestamp($oRow['received_at_utc'] ?? null);
+            $oPersTs = parseUtcTimestamp($oRow['persisted_at_utc'] ?? null);
             $payload = json_decode((string)($oRow['payload_json'] ?? ''), true);
+
+            $rowViolations = [];
+            // 1. Estado operacional inicial obrigatório (cenário sem drainer)
+            if (($oRow['estado'] ?? null) !== 'pendente') {
+                $rowViolations[] = 'estado_not_pendente:' . var_export($oRow['estado'] ?? null, true);
+            }
+            if ((int)($oRow['tentativas'] ?? -1) !== 0) {
+                $rowViolations[] = 'tentativas_not_zero:' . var_export($oRow['tentativas'] ?? null, true);
+            }
+            if (($oRow['erro'] ?? null) !== null) {
+                $rowViolations[] = 'erro_not_null';
+            }
+            if (($oRow['projected_at_utc'] ?? null) !== null) {
+                $rowViolations[] = 'projected_at_utc_not_null';
+            }
+            // 2. Timestamps operacionais válidos e coerentes
+            if ($oRecvTs === null || $oPersTs === null) {
+                $rowViolations[] = 'invalid_utc_timestamps';
+            } elseif ($oRecvTs < $winMin || $oRecvTs > $winMax || $oPersTs < $winMin || $oPersTs > $winMax || $oPersTs < ($oRecvTs - 1.0)) {
+                $rowViolations[] = 'inconsistent_utc_timestamps';
+            }
+            // 3. Identidades, proveniência e vínculos com decisões e respostas
+            if ((int)($oRow['carreira_id'] ?? 0) !== $careerId) {
+                $rowViolations[] = 'career_id_mismatch';
+            }
+            if (!isUuidV4($oRow['command_uid'] ?? null)) {
+                $rowViolations[] = 'invalid_command_uid';
+            }
+            if (!isHex64($oKey)) {
+                $rowViolations[] = 'invalid_chave';
+            }
+            if (!is_array($linkedDec) || !is_array($linkedResp)) {
+                $rowViolations[] = 'missing_decision_or_response_link';
+            } else {
+                if (($oRow['command_uid'] ?? '') !== ($linkedResp['command_uid'] ?? '')) {
+                    $rowViolations[] = 'command_uid_response_mismatch';
+                }
+                if (($oRow['received_at_utc'] ?? '') !== ($linkedResp['received_at_utc'] ?? '')) {
+                    $rowViolations[] = 'received_at_response_mismatch';
+                }
+            }
+            if (!isValidEngineCommit($oRow['engine_commit'] ?? null)) {
+                $rowViolations[] = 'invalid_engine_commit';
+            }
+            // 4. Integridade do payload e correspondência exata com colunas persistidas
             if (!is_array($payload)) {
-                $outSemanticOk = false;
-                break;
+                $rowViolations[] = 'invalid_payload_json';
+            } else {
+                if ((int)($payload['contract_version'] ?? 0) !== 1) {
+                    $rowViolations[] = 'payload_contract_version_invalid';
+                }
+                if ((int)($payload['carreira_id'] ?? 0) !== (int)($oRow['carreira_id'] ?? -1)) {
+                    $rowViolations[] = 'payload_career_id_mismatch';
+                }
+                if (($payload['command_uid'] ?? '') !== ($oRow['command_uid'] ?? '')) {
+                    $rowViolations[] = 'payload_command_uid_mismatch';
+                }
+                if (($payload['chave'] ?? '') !== $oKey) {
+                    $rowViolations[] = 'payload_chave_mismatch';
+                }
+                if (($payload['received_at_utc'] ?? '') !== ($oRow['received_at_utc'] ?? '')) {
+                    $rowViolations[] = 'payload_received_at_mismatch';
+                }
+                if (($payload['engine_commit'] ?? null) !== ($oRow['engine_commit'] ?? null)) {
+                    $rowViolations[] = 'payload_engine_commit_mismatch';
+                }
+                $matches = $payload['matches'] ?? null;
+                if (!is_array($matches) || count($matches) < 1) {
+                    $rowViolations[] = 'payload_matches_empty';
+                } else {
+                    $countedEvents = 0;
+                    foreach ($matches as $mItem) {
+                        if (!is_array($mItem) || !isUuidV4($mItem['match_uid'] ?? null) || ($mItem['engine_commit'] ?? null) !== ($oRow['engine_commit'] ?? null)) {
+                            $rowViolations[] = 'payload_match_provenance_invalid';
+                            break;
+                        }
+                        foreach (($mItem['appearances'] ?? []) as $appItem) {
+                            if (!is_array($appItem) || !isUuidV4($appItem['appearance_uid'] ?? null)) {
+                                $rowViolations[] = 'payload_appearance_uid_invalid';
+                                break 2;
+                            }
+                            $evs = is_array($appItem['events'] ?? null) ? $appItem['events'] : [];
+                            $countedEvents += count($evs);
+                        }
+                    }
+                    $colTotalEvents = (int)($oRow['total_eventos'] ?? -1);
+                    $payTotalEvents = (int)($payload['total_eventos'] ?? -2);
+                    if ($colTotalEvents < 1 || $colTotalEvents !== $payTotalEvents || $colTotalEvents !== $countedEvents) {
+                        $rowViolations[] = "total_eventos_mismatch(col={$colTotalEvents},pay={$payTotalEvents},counted={$countedEvents})";
+                    }
+                    $firstMatch = $matches[0] ?? null;
+                    $firstApp = (is_array($firstMatch['appearances'] ?? null) ? ($firstMatch['appearances'][0] ?? null) : null);
+                    if (!is_array($firstMatch)
+                        || ($firstMatch['mandante'] ?? '') !== ($uniMatch['home'] ?? '')
+                        || ($firstMatch['visitante'] ?? '') !== ($uniMatch['away'] ?? '')
+                        || !is_array($firstApp)
+                        || (int)($firstApp['carreira_id'] ?? 0) !== $careerId
+                        || ($firstApp['estado_participacao'] ?? '') !== 'SENT_OFF'
+                        || (int)($firstApp['minuto_saida'] ?? -1) !== $redMinDb
+                    ) {
+                        $rowViolations[] = 'payload_match_or_appearance_semantic_mismatch';
+                    }
+                }
             }
-            $matches = $payload['matches'] ?? null;
-            if (!is_array($matches) || count($matches) < 1) {
+            if ($rowViolations !== []) {
                 $outSemanticOk = false;
-                break;
+                $outErrors["outbox_row_{$oi}"] = $rowViolations;
             }
-            $firstMatch = $matches[0] ?? null;
-            $apps = is_array($firstMatch['appearances'] ?? null) ? $firstMatch['appearances'] : [];
-            $firstApp = $apps[0] ?? null;
-            $rowValid = (int)($payload['carreira_id'] ?? 0) === $careerId
-                && ($payload['command_uid'] ?? '') === ($oRow['command_uid'] ?? '')
-                && ($payload['chave'] ?? '') === ($oRow['chave'] ?? '')
-                && (int)($payload['total_eventos'] ?? 0) >= 1
-                && (int)($oRow['total_eventos'] ?? 0) === (int)($payload['total_eventos'] ?? -1)
-                && is_array($firstMatch)
-                && !empty($firstMatch['match_uid'])
-                && ($firstMatch['mandante'] ?? '') === ($dbObs['home'] ?? '')
-                && ($firstMatch['visitante'] ?? '') === ($dbObs['away'] ?? '')
-                && is_array($firstApp)
-                && (int)($firstApp['carreira_id'] ?? 0) === $careerId
-                && ($firstApp['estado_participacao'] ?? '') === 'SENT_OFF'
-                && (int)($firstApp['minuto_saida'] ?? -1) === $redMinDb;
-            if (!$rowValid) {
-                $outSemanticOk = false;
-                break;
-            }
-            $outSemanticOk = true;
         }
 
-        $f10Detail = [
+        $f10Ok = $decNoDup && $decAllOk && $decExactCount
+            && $respNoDup && $respExactCount && $respAllOk && $respLastOk
+            && $outCardinalityOk && $outNoDup && $outSemanticOk;
+
+        $initialStateValidation = [
+            'ok' => $f10Ok,
+            'decisoes_rows_validated' => count($decRows),
+            'respostas_rows_validated' => count($respRows),
+            'outbox_rows_validated' => count($outRows),
             'decNoDup' => $decNoDup,
-            'decFirstOk' => $decFirstOk,
-            'decExactCount' => $decExactCount,
+            'decAllOk' => $decAllOk,
+            'decErrors' => $decErrors,
             'respNoDup' => $respNoDup,
-            'respExactCount' => $respExactCount,
-            'respFirstOk' => $respFirstOk,
+            'respAllOk' => $respAllOk,
             'respLastOk' => $respLastOk,
-            'outCount' => count($outRows),
+            'respErrors' => $respErrors,
+            'outCardinalityOk' => $outCardinalityOk,
             'outNoDup' => $outNoDup,
             'outSemanticOk' => $outSemanticOk,
+            'outErrors' => $outErrors,
         ];
+
         supCheck(
-            $decNoDup && $decFirstOk && $decExactCount
-            && $respNoDup && $respExactCount && $respFirstOk && $respLastOk
-            && count($outRows) >= 1 && $outNoDup && $outSemanticOk,
+            $f10Ok,
             'F05-10',
-            'Validação semântica integral de rumo10_decisoes, rumo10_f01_respostas e rumo10_f01_outbox :: ' . json_encode($f10Detail)
+            'Validação semântica independente do estado operacional inicial (decisões, respostas e outbox) :: ' . json_encode($initialStateValidation)
         );
     }
 } catch (Throwable $e) {
     supFail('Exceção no supervisor F05: ' . $e::class . ': ' . $e->getMessage(), [
         'target' => $target,
+        'isolation_nonce' => $isolationNonce,
         'supervisor_sha256' => $supervisorSha,
         'worker_sha256' => $workerSha,
         'fixtures_sha256' => $fixturesSha,
@@ -839,7 +1248,10 @@ echo json_encode([
     'ok' => $ok,
     'contract' => 'rumo10-discipline-f05-v1',
     'supervisor_isolated' => true,
+    'isolation_nonce' => $isolationNonce,
     'os_isolation' => $osIsolationInfo,
+    'mysql_isolation' => $mysqlIsolationInfo,
+    'initial_state_validation' => $initialStateValidation,
     'target' => $target,
     'mysql_verified' => $runMysql,
     'snapshot_boundaries' => $snapshotSummary,
