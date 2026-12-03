@@ -631,6 +631,12 @@ echo json_encode(['auth_dml_ok' => $authSel, 'neighbor_denied' => $nbDenied]);
                     "'nota_atuacao' => 10.0,\n                            'events' => $events,",
                     "appearance_rating_mismatch",
                 ),
+                (
+                    "C5-COMP-A1-COMPETITION-WRONG",
+                    "'competicao_codigo' => $competition,\n                        'rodada_fase' => $rodadaFase,",
+                    "'competicao_codigo' => 'Copa Falsa 999',\n                        'rodada_fase' => $rodadaFase,",
+                    "match_competition_mismatch",
+                ),
             ]
             for label, needle, replacement, expected_reason in c5_ua_cases:
                 udir = tmp / label.lower()
@@ -667,6 +673,53 @@ echo json_encode(['auth_dml_ok' => $authSel, 'neighbor_denied' => $nbDenied]);
                     and not (ou / "candidate.json").exists(),
                     f"{label}: Produtor recusa adulteração semântica F01 em F05-10 ({expected_reason}) sem gerar artefato",
                     u_comb[:350],
+                )
+
+            # -----------------------------------------------------------------
+            # COMPLEMENTAÇÃO A (C5-COMP-A2 e C5-COMP-A3): Adulterações correlacionadas entre representações distintas
+            # -----------------------------------------------------------------
+            for comp_label, target_rel, needle, replacement, expected_token in [
+                (
+                    "C5-COMP-A2-CORRELATED-CROSS-REP",
+                    "app/Repository.php",
+                    "$telemetryEnvelope=F01Telemetry::extractEnvelope($before,$next,$action,$input,$commandUid,$key,$receivedAt);",
+                    "if ($action === 'advance' && isset($next['matches']) && is_array($next['matches'])) { foreach ($next['matches'] as &$cm) { if (($cm['status'] ?? '') === 'finalizada' && ($cm['participation_state'] ?? '') === 'SENT_OFF') { $cm['exit'] = 90; $cm['exited_minute'] = 90; } } unset($cm); }\n            $telemetryEnvelope=F01Telemetry::extractEnvelope($before,$next,$action,$input,$commandUid,$key,$receivedAt);",
+                    "F05-10",
+                ),
+                (
+                    "C5-COMP-A3-CORRELATED-FAKE-COMMIT",
+                    "app/CanonicalIdentity.php",
+                    "return self::resolveCommitForDirectory($rootDir);",
+                    "return str_repeat('b', 40);",
+                    "engine_commit_expected_mismatch",
+                ),
+            ]:
+                cdir = tmp / comp_label.lower()
+                crepo = cdir / "repo"
+                subprocess.run(["git", "clone", "--quiet", "--shared", str(ROOT), str(crepo)], check=True)
+                subprocess.run(["git", "-C", str(crepo), "checkout", "--quiet", head], check=True)
+                cf = crepo / target_rel
+                csrc = cf.read_text(encoding="utf-8")
+                if needle not in csrc:
+                    check(False, f"{comp_label}: âncora não encontrada em {target_rel}")
+                    continue
+                cf.write_text(csrc.replace(needle, replacement, 1), encoding="utf-8")
+                subprocess.run(["git", "-C", str(crepo), "config", "user.email", "test@example.invalid"], check=True)
+                subprocess.run(["git", "-C", str(crepo), "config", "user.name", "Test"], check=True)
+                subprocess.run(["git", "-C", str(crepo), "add", target_rel], check=True)
+                subprocess.run(["git", "-C", str(crepo), "commit", "--quiet", "-m", f"test: {comp_label}"], check=True)
+                chead = git_head(crepo)
+                rc, jc, ec = make_run_and_jobs(cdir, chead, creds, db_name)
+                oc = cdir / "sealed"
+                res_c2 = run_producer(crepo, rc, oc, ec, jc, require_f05=True)
+                c_comb = res_c2.stderr + res_c2.stdout
+                check(
+                    res_c2.returncode != 0
+                    and expected_token in c_comb
+                    and not (oc / "release.tar.gz").exists()
+                    and not (oc / "candidate.json").exists(),
+                    f"{comp_label}: Produtor recusa adulteração correlacionada entre representações distintas ({expected_token}) sem gerar artefato",
+                    c_comb[:350],
                 )
 
             # -----------------------------------------------------------------

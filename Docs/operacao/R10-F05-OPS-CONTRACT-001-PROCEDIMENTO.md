@@ -12,11 +12,11 @@
 | Componente | Referência / Hash Atual (`main`) | Referência / Hash Candidato (`feat/r10-f05-ops-contract-001`) |
 |---|---|---|
 | **Workflow oficial** | `.github/workflows/production-consolidated.yml` | `.github/workflows/production-consolidated.yml` |
-| **SHA-256 canônico (LF) do workflow** | `f810a72bba7927d21f157306b81b3f746879e19b0c1e68af1b98766dc3707a52` | `50982c44662a675282646b1d6a46d02763e01ad00d92a40b70ccc448b2866168` |
-| **Referência `trusted` do produtor** | `bb654298f52df1e18cc2cef908b545981fad1e9b` | `f8d94f6f35b43e378606aecde88067e6cc87ae7b` |
-| **Produtor (`publisher/bin/main-release.py`)** | *(baseline main)* | `d27348d3115f116540a3181f7c1d86f1b6f41a9863418e2bb11b1a8df9c221cf` |
+| **SHA-256 canônico (LF) do workflow** | `f810a72bba7927d21f157306b81b3f746879e19b0c1e68af1b98766dc3707a52` | `7b8ac4cb043368561dc4d0fc3459605a33ee833176c8ffb452e921fae720d982` |
+| **Referência `trusted` do produtor** | `bb654298f52df1e18cc2cef908b545981fad1e9b` | `a9156d8139fd3658f406b3e7e5b1a3822beeb51d` |
+| **Produtor (`publisher/bin/main-release.py`)** | *(baseline main)* | `e389e3fda6b03035a583661bbcd95f7f34ece5449120cc21f2fd8064db22a180` |
 | **Fachada oracle (`f05-writer-oracle.php`)** | *(inexistente)* | `a2daf34153259626a26c4888d54952b50a0bb0bff026e1c8c63763712079a083` |
-| **Supervisor confiável (`f05-oracle-supervisor.php`)** | *(inexistente)* | `15d095fa1d1a4fa5837974b441ef640b67aeb9d44755246f2db157bbd184cd14` |
+| **Supervisor confiável (`f05-oracle-supervisor.php`)** | *(inexistente)* | `1c16720c400363b02d39683b560f69bdc3412b51f6993042aa338c99a2e2051b` |
 | **Worker isolado (`f05-oracle-worker.php`)** | *(inexistente)* | `99c60b35f0e4c7f93a21f6b36602998b33a48e03a77d5e243178f334ddfb901c` |
 | **Fixtures sintéticas (`f05-saves.json`)** | *(inexistente)* | `5ffa60edb82ed65fd527a9dd4d686f5a18605603fa7f8a254c0239d8849e11d7` |
 | **Manifesto schema/aux (`f05-aux-manifest.json`)** | *(inexistente)* | `b68cf021911fa2e732511534c8f868fe6a93a714d2a89669c47d35f722839abd` |
