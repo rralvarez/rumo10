@@ -241,6 +241,69 @@ function isValidEngineCommit(mixed $v): bool {
     return is_string($v) && preg_match('/^([0-9a-f]{40}|desconhecido)$/', $v) === 1;
 }
 
+/**
+ * Deriva a proveniência esperada (engine_commit) de forma independente do runtime candidato (OS-F01-P1-006 / C5-COMP-001).
+ * Em pacote extraído sem .git e sem build-manifest.json, o contrato exige literalmente 'desconhecido'.
+ */
+function expectedEngineCommitForTarget(string $targetDir): ?string {
+    $hasGit = is_dir($targetDir . DIRECTORY_SEPARATOR . '.git') || is_file($targetDir . DIRECTORY_SEPARATOR . '.git');
+    if (!$hasGit && !is_file($targetDir . DIRECTORY_SEPARATOR . 'build-manifest.json')) {
+        return 'desconhecido';
+    }
+    return null;
+}
+
+/**
+ * Deriva competicao_codigo conforme as regras confiáveis de Competition::label() lendo apenas JSONs do catálogo confiável (C5-COMP-001).
+ * NUNCA carrega código executável do runtime candidato.
+ */
+function resolveExpectedCompetitionLabel(array $uni, string $trustedRoot): ?string {
+    if (empty($uni['official'])) {
+        return 'Liga regional';
+    }
+    $catalogFiles = [
+        'competitions-2026.json',
+        'state-competitions-2026.json',
+        'international-competitions-2026.json',
+        'europe-competitions-2026.json',
+        'concacaf-competitions-2026.json',
+        'africa-south-competitions-2026.json',
+        'top250-competitions-2026.json',
+    ];
+    $catalogById = [];
+    foreach ($catalogFiles as $cf) {
+        $p = $trustedRoot . DIRECTORY_SEPARATOR . 'database' . DIRECTORY_SEPARATOR . $cf;
+        if (!is_file($p)) {
+            continue;
+        }
+        $decoded = json_decode((string)file_get_contents($p), true);
+        if (is_array($decoded)) {
+            foreach ($decoded as $entry) {
+                if (is_array($entry) && isset($entry['id'], $entry['name'])) {
+                    $catalogById[(string)$entry['id']] = $entry;
+                }
+            }
+        }
+    }
+    if (!empty($uni['starting'])) {
+        if (!isset($uni['entry_division'])) {
+            return 'Seu primeiro contrato';
+        }
+        $entryId = (string)$uni['entry_division'];
+        return isset($catalogById[$entryId]['name']) ? (string)$catalogById[$entryId]['name'] : null;
+    }
+    $compId = (string)($uni['competition_id'] ?? '');
+    if ($compId === '' || !isset($catalogById[$compId]['name'])) {
+        return null;
+    }
+    $club = (string)($uni['club'] ?? '');
+    $teams = is_array($catalogById[$compId]['teams'] ?? null) ? $catalogById[$compId]['teams'] : [];
+    if ($club !== '' && $teams !== [] && !in_array($club, $teams, true)) {
+        return null;
+    }
+    return (string)$catalogById[$compId]['name'];
+}
+
 function inferExpectedF01EventType(string $text): string {
     $t = mb_strtolower($text);
     if (str_contains($t, 'gol')) return 'gol';
@@ -1201,6 +1264,11 @@ try {
             }
             if (!isValidEngineCommit($oRow['engine_commit'] ?? null)) {
                 $rowViolations[] = 'invalid_engine_commit';
+            } else {
+                $expTargetCommit = expectedEngineCommitForTarget($target);
+                if ($expTargetCommit !== null && ($oRow['engine_commit'] ?? null) !== $expTargetCommit) {
+                    $rowViolations[] = "engine_commit_expected_mismatch(exp={$expTargetCommit})";
+                }
             }
             // 4. Integridade do payload e correspondência exata com colunas persistidas
             if (!is_array($payload)) {
@@ -1252,16 +1320,18 @@ try {
                         if ($payHg !== $expHg || $payAg !== $expAg
                             || (isset($lastRespMatch['hg']) ? (int)$lastRespMatch['hg'] : null) !== $expHg
                             || (isset($lastRespMatch['ag']) ? (int)$lastRespMatch['ag'] : null) !== $expAg
-                            || (is_int($payHg) && ($payHg < 0 || $payHg > 30))
-                            || (is_int($payAg) && ($payAg < 0 || $payAg > 30))
+                            || ($payHg !== null && (!is_int($payHg) || $payHg < 0))
+                            || ($payAg !== null && (!is_int($payAg) || $payAg < 0))
                         ) {
                             $rowViolations[] = 'match_score_mismatch';
                         }
                         if ((int)($mItem['temporada_numero'] ?? -1) !== $expSeason || (int)($uni['season'] ?? -2) !== $expSeason) {
                             $rowViolations[] = 'match_season_mismatch';
                         }
-                        if (!is_string($mItem['competicao_codigo'] ?? null) || trim((string)$mItem['competicao_codigo']) === '') {
-                            $rowViolations[] = 'match_competition_invalid';
+                        $expCompetitionLabel = resolveExpectedCompetitionLabel($uni, $resolvedAuxRoot);
+                        $payCompetition = array_key_exists('competicao_codigo', $mItem) ? $mItem['competicao_codigo'] : '__MISSING__';
+                        if ($expCompetitionLabel === null || $payCompetition !== $expCompetitionLabel) {
+                            $rowViolations[] = 'match_competition_mismatch';
                         }
                         $payRound = array_key_exists('rodada_fase', $mItem) ? $mItem['rodada_fase'] : '__MISSING__';
                         if ($payRound !== $expRound) {
@@ -1270,10 +1340,12 @@ try {
                         if (($mItem['modo_resolucao'] ?? '') !== 'normal') {
                             $rowViolations[] = 'match_resolution_mode_mismatch';
                         }
-                        if (($mItem['batch_uid'] ?? null) !== null || ($mItem['sequencia_no_batch'] ?? null) !== null) {
+                        if (!array_key_exists('batch_uid', $mItem) || $mItem['batch_uid'] !== null
+                            || !array_key_exists('sequencia_no_batch', $mItem) || $mItem['sequencia_no_batch'] !== null
+                        ) {
                             $rowViolations[] = 'match_batch_fields_unexpected_in_normal_mode';
                         }
-                        if (($mItem['engine_commit'] ?? null) !== ($oRow['engine_commit'] ?? null)) {
+                        if (!array_key_exists('engine_commit', $mItem) || $mItem['engine_commit'] !== ($oRow['engine_commit'] ?? null)) {
                             $rowViolations[] = 'match_engine_commit_mismatch';
                         }
 
