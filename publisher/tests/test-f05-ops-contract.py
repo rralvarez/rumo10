@@ -414,7 +414,7 @@ def main() -> int:
                 (
                     "C4-P101-3-OUTBOX-ERRO",
                     "INSERT INTO rumo10_f01_outbox (carreira_id, command_uid, chave, engine_commit, total_eventos, payload_json, estado, received_at_utc, persisted_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP(6))",
-                    "INSERT INTO rumo10_f01_outbox (carreira_id, command_uid, chave, engine_commit, total_eventos, payload_json, estado, erro, received_at_utc, persisted_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, 'initial_err', ?, CURRENT_TIMESTAMP(6))",
+                    "INSERT INTO rumo10_f01_outbox (carreira_id, command_uid, chave, engine_commit, total_eventos, payload_json, estado, erro, received_at_utc, persisted_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, \\'initial_err\\', ?, CURRENT_TIMESTAMP(6))",
                     "erro_not_null",
                 ),
                 (
