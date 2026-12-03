@@ -719,10 +719,15 @@ try {
         $probeCmd = [
             PHP_BINARY, $workerScriptCopy, '--phase', 'probe-isolation',
             '--isolation-nonce', $isolationNonce,
-            '--probe-trusted-path', $workerPath,
-            '--probe-staging-path', $workerFixtures,
             '--probe-admin-user', $supDbUser,
         ];
+        if ($workerUser !== '') {
+            // Sonda de escrita/chmod somente sob UID distinto (staging 0555/0444 pertence ao supervisor; nunca muta arquivo real sem UID distinto)
+            $probeCmd[] = '--probe-trusted-path';
+            $probeCmd[] = $workerScriptCopy;
+            $probeCmd[] = '--probe-staging-path';
+            $probeCmd[] = $workerFixtures;
+        }
         if ($adminSocket !== '') {
             $probeCmd[] = '--probe-admin-socket';
             $probeCmd[] = $adminSocket;
