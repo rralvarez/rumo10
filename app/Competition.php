@@ -115,11 +115,12 @@ final class Competition {
         $rows=self::standings($t,$phase?$teams:null,$phase);
         return array_values(array_filter(array_column($rows,'team'),fn($team)=>in_array($team,$teams,true)));
     }
-    public static function simulate(array &$m,array $g=[]): void {
+    public static function simulate(array &$m,array &$g=[]): void {
         if($m['status']==='finalizada')return;
         TeamStrength::snapshot($m,$g);[$home,$away]=TeamStrength::expectations($m['home_overall'],$m['away_overall']);
         $m['hg']=TeamStrength::goals($home); $m['ag']=TeamStrength::goals($away); $m['status']='finalizada';$m['minute']=90;
         $m['home_yellow']=random_int(0,5);$m['away_yellow']=random_int(0,5);$m['home_red']=random_int(0,10)===0?1:0;$m['away_red']=random_int(0,10)===0?1:0;
+        if($g!==[] && class_exists('MatchDiscipline')) MatchDiscipline::serveSuspensionsForSimulatedMatch($g,$m);
     }
     public static function leaguePhase(array &$t,array $groups,string $phase,bool|array $return=true): void {
         $start=$t['phase_end']+1; $t['phase_start']=$start; $t['phase']=$phase; $t['groups']=$groups; $t['ties']=[];

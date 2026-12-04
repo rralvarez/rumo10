@@ -13,6 +13,7 @@ final class MatchDiscipline {
      * e preparada para substituição futura por regras específicas provenientes do RumoHub.
      */
     public const PROVISIONAL_POLICY_VERSION = 'rumo10-discipline-universal-v1';
+    public const PROVISIONAL_POLICY_ACTIVE = true;
     public const PROVISIONAL_UNIVERSAL_POLICY = [
         'policy_version' => self::PROVISIONAL_POLICY_VERSION,
         'policy_origin' => 'provisional_universal_game_policy',
@@ -44,21 +45,35 @@ final class MatchDiscipline {
     }
 
     /**
-     * Consulta os parâmetros regulamentares da competição específica.
-     * Quando a competição possui regulamento específico cadastrado (ou futuramente via RumoHub),
-     * retorna esse regulamento com policy_origin='competition_specific_official'.
-     * Na ausência de regulamento específico, aplica a política universal provisória versionada do jogo (C06).
+     * Consulta o regulamento específico cadastrado no catálogo da competição (preservado para uso futuro via RumoHub),
+     * sem ativá-lo automaticamente enquanto a política universal provisória estiver vigente.
      */
-    public static function competitionRules(string $competitionId): array {
+    public static function specificCompetitionRules(string $competitionId): ?array {
         $catalog = class_exists('Competition') ? Competition::catalog() : [];
         $specific = $catalog[$competitionId]['disciplinary']
             ?? $catalog[$competitionId]['rules']['disciplinary']
-            ?? [];
-        if (is_array($specific) && $specific !== []) {
-            return $specific + [
-                'policy_origin' => 'competition_specific_official',
-                'policy_version' => (string)($specific['policy_version'] ?? 'competition-catalog-v1'),
-            ];
+            ?? null;
+        if (!is_array($specific) || $specific === []) {
+            return null;
+        }
+        return $specific + [
+            'policy_origin' => 'competition_specific_official',
+            'policy_version' => (string)($specific['policy_version'] ?? 'competition-catalog-v1'),
+        ];
+    }
+
+    /**
+     * Consulta os parâmetros regulamentares aplicáveis à competição.
+     * Durante a vigência da política universal provisória (PROVISIONAL_POLICY_ACTIVE === true),
+     * aplica uniformemente PROVISIONAL_UNIVERSAL_POLICY (3 amarelos / 2º amarelo / vermelho direto = 1 partida),
+     * preservando eventuais regulamentos específicos existentes para ativação futura.
+     */
+    public static function competitionRules(string $competitionId, bool $useSpecificWhenAvailable = false): array {
+        if ($useSpecificWhenAvailable || !self::PROVISIONAL_POLICY_ACTIVE) {
+            $specific = self::specificCompetitionRules($competitionId);
+            if ($specific !== null) {
+                return $specific;
+            }
         }
         return self::PROVISIONAL_UNIVERSAL_POLICY;
     }
@@ -1068,6 +1083,10 @@ final class MatchDiscipline {
         if (!empty($m['disciplinary_processed'])) {
             return;
         }
+        // Partidas não finalizadas não consomem suspensões nem são marcadas como processadas (R10-F05-HOM-001-R3).
+        if (array_key_exists('status', $m) && $m['status'] !== 'finalizada') {
+            return;
+        }
 
         $cid = $m['competition'] ?? ($g['competition_id'] ?? 'legacy');
         $g['disciplinary'] = $g['disciplinary'] ?? [];
@@ -1084,8 +1103,12 @@ final class MatchDiscipline {
         $disp['policy_origin'] = (string)($rules['policy_origin'] ?? 'provisional_universal_game_policy');
         $disp['policy_version'] = (string)($rules['policy_version'] ?? self::PROVISIONAL_POLICY_VERSION);
 
-        // Processa cumprimento e acúmulo de suspensões coletivas (companheiros e adversários nominalmente vinculados)
-        self::processCollectiveMatchEnd($g, $m, $cid, $rules);
+        // Controle idempotente independente para disciplina coletiva: impede duplicação caso o protagonista
+        // saia por conflito disciplinar / reconciliação pendente (sem disciplinary_processed=true).
+        if (empty($m['collective_disciplinary_processed'])) {
+            self::processCollectiveMatchEnd($g, $m, $cid, $rules);
+            $m['collective_disciplinary_processed'] = true;
+        }
 
         // Se estava cumprindo suspensão nesta competição (partida válida finalizada), decrementa
         if (($m['participation_state'] ?? '') === MatchParticipation::STATE_SUSPENDED) {
@@ -1289,6 +1312,52 @@ final class MatchDiscipline {
                 }
             }
             unset($rec);
+        }
+    }
+
+    /**
+     * Desconta 1 partida de suspensão individual previamente registrada em $g['collective_disciplinary']
+     * ao encerrar uma partida válida já simulada por Competition::simulate() (NPC vs NPC),
+     * sem gerar novos eventos disciplinares individuais e com idempotência estrita (R10-F05-HOM-001-R3).
+     */
+    public static function serveSuspensionsForSimulatedMatch(array &$g, array &$m, ?string $competitionId = null): void {
+        if (($m['status'] ?? '') !== 'finalizada') {
+            return;
+        }
+        if (!empty($m['collective_disciplinary_processed']) || !empty($m['collective_suspensions_served_processed'])) {
+            return;
+        }
+        if (($m['phase'] ?? '') === 'barrage' && empty($m['competition'])) {
+            return;
+        }
+        $cid = $competitionId ?? (string)($m['competition'] ?? ($g['competition_id'] ?? ''));
+        if ($cid === '' || empty($g['collective_disciplinary'][$cid]) || !is_array($g['collective_disciplinary'][$cid])) {
+            return;
+        }
+
+        $servedAny = false;
+        foreach (['home', 'away'] as $side) {
+            $club = (string)($m[$side] ?? '');
+            if ($club === '' || empty($g['collective_disciplinary'][$cid][$club]) || !is_array($g['collective_disciplinary'][$cid][$club])) {
+                continue;
+            }
+            foreach ($g['collective_disciplinary'][$cid][$club] as $aid => &$rec) {
+                if (!is_array($rec) || (int)($rec['pending_suspension'] ?? 0) <= 0) {
+                    continue;
+                }
+                $rec['pending_suspension']--;
+                $rec['suspensions_served'] = (int)($rec['suspensions_served'] ?? 0) + 1;
+                if ($rec['pending_suspension'] === 0) {
+                    $rec['suspension_reason'] = '';
+                    $rec['regulatory_status'] = 'regular';
+                }
+                $servedAny = true;
+            }
+            unset($rec);
+        }
+
+        if ($servedAny) {
+            $m['collective_suspensions_served_processed'] = true;
         }
     }
 }
