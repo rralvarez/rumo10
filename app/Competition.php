@@ -115,12 +115,12 @@ final class Competition {
         $rows=self::standings($t,$phase?$teams:null,$phase);
         return array_values(array_filter(array_column($rows,'team'),fn($team)=>in_array($team,$teams,true)));
     }
-    public static function simulate(array &$m,array &$g=[]): void {
+    public static function simulate(array &$m,array &$g=[],?string $competitionId=null): void {
         if($m['status']==='finalizada')return;
         TeamStrength::snapshot($m,$g);[$home,$away]=TeamStrength::expectations($m['home_overall'],$m['away_overall']);
         $m['hg']=TeamStrength::goals($home); $m['ag']=TeamStrength::goals($away); $m['status']='finalizada';$m['minute']=90;
         $m['home_yellow']=random_int(0,5);$m['away_yellow']=random_int(0,5);$m['home_red']=random_int(0,10)===0?1:0;$m['away_red']=random_int(0,10)===0?1:0;
-        if($g!==[] && class_exists('MatchDiscipline')) MatchDiscipline::serveSuspensionsForSimulatedMatch($g,$m);
+        if($g!==[] && class_exists('MatchDiscipline')) MatchDiscipline::serveSuspensionsForSimulatedMatch($g,$m,$competitionId);
     }
     public static function leaguePhase(array &$t,array $groups,string $phase,bool|array $return=true): void {
         $start=$t['phase_end']+1; $t['phase_start']=$start; $t['phase']=$phase; $t['groups']=$groups; $t['ties']=[];
@@ -391,18 +391,19 @@ final class Competition {
         }
         self::knockout($t,self::seededPairs(self::rank($t,$winners)),$phase==='oitavas'?'quartas':'semifinal',$format==='paulista_swiss'?1:2,$format==='sp_advantage'?'advantage':'penalties');
     }
-    public static function finish(array &$t,array $g=[]): void {
-        $guard=0;while(!$t['done'] && $guard++<16){foreach($t['matches'] as &$m)self::simulate($m,$g);unset($m);self::nextPhase($t);}
+    public static function finish(array &$t,array &$g=[]): void {
+        $cid=isset($t['id']) && is_string($t['id']) && $t['id']!=='' ? $t['id'] : null;
+        $guard=0;while(!$t['done'] && $guard++<16){foreach($t['matches'] as &$m)self::simulate($m,$g,$cid);unset($m);self::nextPhase($t);}
         if(!$t['done'])throw new LogicException('Competição não finalizou.');
     }
     public static function afterWeekend(array &$g): void {
         $id=$g['competition_id'];$t=&$g['competitions'][$id];$t['matches']=$g['matches'];
         while(true) {
-            foreach($t['matches'] as &$m) if($m['round']<=$g['round'])self::simulate($m,$g);unset($m);
+            foreach($t['matches'] as &$m) if($m['round']<=$g['round'])self::simulate($m,$g,$id);unset($m);
             $next=null;foreach($t['matches'] as $m)if($m['status']!=='finalizada' && in_array($g['club'],[$m['home'],$m['away']],true)){$next=$m['round'];break;}
             if($next!==null){$g['matches']=$t['matches'];$g['round']=$next;$g['stage']='treino';return;}
             // Eliminação não cancela os jogos dos demais clubes nem inventa adversário.
-            foreach($t['matches'] as &$m)self::simulate($m,$g);unset($m);
+            foreach($t['matches'] as &$m)self::simulate($m,$g,$id);unset($m);
             if($t['done'])break;
             self::nextPhase($t);
             if($t['done'])break;

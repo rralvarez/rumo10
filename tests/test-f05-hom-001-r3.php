@@ -287,6 +287,97 @@ Competition::referenceScope($mockCatalog, static function (): void {
     );
 });
 
+// =========================================================================
+// 5. R3-PROP-001: Propagação completeWorld() -> finish() -> simulate()
+//    com identificador efetivo da competição, cumprimento único e isolamento
+// =========================================================================
+$gProp = Game::legacyCreate('Matheus Braga', 'São Paulo', 'SP', 'volante');
+$gProp['competition_id'] = 'br-d'; // competição ativa distinta da finalizada
+$tSp = Competition::tournament('sp-a4');
+$targetClub = (string)$tSp['teams'][0];
+$clubMatchIdx = null;
+foreach ($tSp['matches'] as $idx => &$tm) {
+    if ($clubMatchIdx === null && ($tm['home'] === $targetClub || $tm['away'] === $targetClub)) {
+        $clubMatchIdx = $idx;
+        continue; // deixa exatamente 1 partida pendente para $targetClub na fase atual
+    }
+    $tm['hg'] = 1;
+    $tm['ag'] = 0;
+    $tm['status'] = 'finalizada';
+    $tm['minute'] = 90;
+}
+unset($tm);
+
+$gProp['collective_disciplinary']['sp-a4'][$targetClub]['prop-a1'] = [
+    'athlete_name' => 'Eduardo Santos',
+    'yellow_accumulated' => 0,
+    'pending_suspension' => 1,
+    'suspension_reason' => 'Cartão vermelho direto (1 partida)',
+    'suspensions_served' => 0,
+    'regulatory_status' => 'suspended',
+];
+$gProp['collective_disciplinary']['br-d'][$targetClub]['prop-a1'] = [
+    'athlete_name' => 'Eduardo Santos',
+    'yellow_accumulated' => 0,
+    'pending_suspension' => 1,
+    'suspension_reason' => 'Cartão vermelho direto (1 partida)',
+    'suspensions_served' => 0,
+    'regulatory_status' => 'suspended',
+];
+
+Competition::finish($tSp, $gProp);
+Competition::finish($tSp, $gProp); // reexecução idempotente
+
+r3Check(
+    !empty($tSp['done'])
+    && (int)$gProp['collective_disciplinary']['sp-a4'][$targetClub]['prop-a1']['pending_suspension'] === 0
+    && (int)$gProp['collective_disciplinary']['sp-a4'][$targetClub]['prop-a1']['suspensions_served'] === 1
+    && ($gProp['collective_disciplinary']['sp-a4'][$targetClub]['prop-a1']['regulatory_status'] ?? '') === 'regular'
+    && (int)$gProp['collective_disciplinary']['br-d'][$targetClub]['prop-a1']['pending_suspension'] === 1
+    && (int)$gProp['collective_disciplinary']['br-d'][$targetClub]['prop-a1']['suspensions_served'] === 0,
+    'R3-PROP-001.1: Competition::finish($t, $g) propaga cumprimento único ao $g original usando $t[id] e isola competição ativa'
+);
+
+// Fluxo completo via Competition::completeWorld($g)
+$tWorldSp = Competition::tournament('sp-a4');
+$worldClub = (string)$tWorldSp['teams'][0];
+$gWorld = Game::create('Lucas Moura', 'São Paulo', 'SP', 'meia', $worldClub, 'normal');
+$gWorld['competition_id'] = 'br-d';
+// Deixa 'br-d' já concluída e 'sp-a4' com partidas pendentes do clube $worldClub
+$tWorldBrd = Competition::tournament('br-d', $gWorld['memberships']['br-d'] ?? null);
+Competition::finish($tWorldBrd); // já concluída antes de completeWorld()
+$gWorld['competitions']['sp-a4'] = $tWorldSp;
+$gWorld['competitions']['br-d'] = $tWorldBrd;
+$gWorld['collective_disciplinary']['sp-a4'][$worldClub]['world-sp-1'] = [
+    'athlete_name' => 'Thiago Mendes',
+    'yellow_accumulated' => 0,
+    'pending_suspension' => 1,
+    'suspension_reason' => 'Cartão vermelho direto (1 partida)',
+    'suspensions_served' => 0,
+    'regulatory_status' => 'suspended',
+];
+$gWorld['collective_disciplinary']['br-d'][$worldClub]['world-brd-1'] = [
+    'athlete_name' => 'Thiago Mendes',
+    'yellow_accumulated' => 0,
+    'pending_suspension' => 1,
+    'suspension_reason' => 'Cartão vermelho direto (1 partida)',
+    'suspensions_served' => 0,
+    'regulatory_status' => 'suspended',
+];
+
+Competition::completeWorld($gWorld);
+Competition::finish($gWorld['competitions']['sp-a4'], $gWorld); // reexecução idempotente
+
+r3Check(
+    !empty($gWorld['competitions']['sp-a4']['done'])
+    && (int)$gWorld['collective_disciplinary']['sp-a4'][$worldClub]['world-sp-1']['pending_suspension'] === 0
+    && (int)$gWorld['collective_disciplinary']['sp-a4'][$worldClub]['world-sp-1']['suspensions_served'] === 1
+    && ($gWorld['collective_disciplinary']['sp-a4'][$worldClub]['world-sp-1']['regulatory_status'] ?? '') === 'regular'
+    && (int)$gWorld['collective_disciplinary']['br-d'][$worldClub]['world-brd-1']['pending_suspension'] === 1
+    && (int)$gWorld['collective_disciplinary']['br-d'][$worldClub]['world-brd-1']['suspensions_served'] === 0,
+    'R3-PROP-001.2: Competition::completeWorld($g) -> finish() -> simulate() persiste cumprimento único em sp-a4 sem afetar competição ativa br-d'
+);
+
 echo "\n=======================================================\n";
 echo "RESULTADO R10-F05-HOM-001-R3: {$pass} PASS | {$fail} FAIL\n";
 echo "=======================================================\n";
