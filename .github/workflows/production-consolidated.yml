@@ -121,7 +121,7 @@ jobs:
           path: source
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 0efb6fb1d8e6ba366ce4caa0e174a905e6bda5aa
+          ref: fa872105d8edd8b1fb376e3b73a7c06597c5b83b
           persist-credentials: false
           path: trusted
       - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
