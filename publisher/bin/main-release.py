@@ -22,7 +22,7 @@ V3_CONTRACT = "rumo10-development-v3"
 F05_CONTRACT = "rumo10-discipline-f05-v1"
 
 # Digests canônicos (LF) pinados no produtor confiável (P1-01 / P1-02 / G1-C5)
-TRUSTED_F05_SUPERVISOR_SHA256 = "1c16720c400363b02d39683b560f69bdc3412b51f6993042aa338c99a2e2051b"
+TRUSTED_F05_SUPERVISOR_SHA256 = "0958a5bd394278e800b11c8242b93456f947319682b3e5c9514ab572718b39ea"
 TRUSTED_F05_WORKER_SHA256 = "99c60b35f0e4c7f93a21f6b36602998b33a48e03a77d5e243178f334ddfb901c"
 TRUSTED_F05_FIXTURES_SHA256 = "5ffa60edb82ed65fd527a9dd4d686f5a18605603fa7f8a254c0239d8849e11d7"
 TRUSTED_F05_AUX_MANIFEST_SHA256 = "b68cf021911fa2e732511534c8f868fe6a93a714d2a89669c47d35f722839abd"
@@ -286,6 +286,7 @@ def verify_f05_payload(
             os_iso = report.get("os_isolation")
 
             b1 = snap_bounds.get("boundary_1_original_sha256") if isinstance(snap_bounds, dict) else None
+            closing_cross = init_state.get("closing_score_cross_validation") if isinstance(init_state, dict) else None
             basic_ok = (
                 proc.returncode == 0
                 and report.get("ok") is True
@@ -303,6 +304,9 @@ def verify_f05_payload(
                 and int(init_state.get("decisoes_rows_validated", 0)) >= 1
                 and int(init_state.get("respostas_rows_validated", 0)) >= 1
                 and int(init_state.get("outbox_rows_validated", 0)) >= 1
+                and isinstance(closing_cross, dict)
+                and closing_cross.get("ok") is True
+                and closing_cross.get("closing_candidates_count") == 1
                 and report.get("contract") == F05_CONTRACT
                 and report.get("supervisor_sha256") == TRUSTED_F05_SUPERVISOR_SHA256
                 and report.get("worker_sha256") == TRUSTED_F05_WORKER_SHA256
@@ -407,6 +411,7 @@ def verify_f05_payload(
                     "decisoes_rows_validated": init_state["decisoes_rows_validated"],
                     "respostas_rows_validated": init_state["respostas_rows_validated"],
                     "outbox_rows_validated": init_state["outbox_rows_validated"],
+                    "closing_score_cross_validation": closing_cross,
                 },
                 "mysql_least_privilege_user": True,
                 "mysql_verified": True,

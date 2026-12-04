@@ -316,6 +316,163 @@ function inferExpectedF01EventType(string $text): string {
     return 'lance';
 }
 
+/**
+ * Validação cruzada independente entre o placar persistido (universo, resposta, outbox)
+ * e o evento legítimo de encerramento regulamentar da mesma partida (R10-F05-OPS-CONTRACT-001-G1-C6).
+ *
+ * Regras derivadas exclusivamente do runtime aprovado (app/Game.php:675):
+ * - Evento regulamentar: `text === 'Placar: <H> × <A>.'` com `minute >= 90` (igual ao minuto final da partida).
+ * - Preserva orientação mandante (<H>) × visitante (<A>), sem teto arbitrário de gols e sem contar "gol".
+ * - Falha fechada diante de ausência, duplicidade/conflito, ordem temporal inválida ou divergência em qualquer representação.
+ */
+function validateClosingScoreCrossInvariant(
+    array $events,
+    array $uniMatch,
+    array $lastRespMatch,
+    array $outboxMatch
+): array {
+    $matchUid = (string)($outboxMatch['match_uid'] ?? '');
+    $matchFinalMinute = isset($uniMatch['minute']) && is_numeric($uniMatch['minute']) ? (int)$uniMatch['minute'] : -1;
+    $uniGoals = [
+        isset($uniMatch['hg']) && $uniMatch['hg'] !== null ? (int)$uniMatch['hg'] : null,
+        isset($uniMatch['ag']) && $uniMatch['ag'] !== null ? (int)$uniMatch['ag'] : null,
+    ];
+    $respGoals = [
+        isset($lastRespMatch['hg']) && $lastRespMatch['hg'] !== null ? (int)$lastRespMatch['hg'] : null,
+        isset($lastRespMatch['ag']) && $lastRespMatch['ag'] !== null ? (int)$lastRespMatch['ag'] : null,
+    ];
+    $outGoals = [
+        array_key_exists('gols_mandante', $outboxMatch) && is_int($outboxMatch['gols_mandante']) ? $outboxMatch['gols_mandante'] : null,
+        array_key_exists('gols_visitante', $outboxMatch) && is_int($outboxMatch['gols_visitante']) ? $outboxMatch['gols_visitante'] : null,
+    ];
+
+    $violations = [];
+    $closingCandidates = [];
+    $allScoreEvents = [];
+
+    foreach ($events as $idx => $ev) {
+        if (!is_array($ev)) {
+            continue;
+        }
+        $evMin = array_key_exists('minuto_jogo', $ev) && is_int($ev['minuto_jogo']) ? $ev['minuto_jogo'] : null;
+        $evSeq = isset($ev['sequencia_partida']) && is_int($ev['sequencia_partida']) ? $ev['sequencia_partida'] : ($idx + 1);
+        $dados = is_array($ev['dados_evento_json'] ?? null) ? $ev['dados_evento_json'] : [];
+        $text = isset($dados['text']) && is_string($dados['text']) ? trim($dados['text']) : '';
+
+        if ($text !== '' && preg_match('/^Placar:\s*(\d+)\s*×\s*(\d+)\.$/u', $text, $pm) === 1) {
+            $parsed = [
+                'index' => $idx,
+                'sequence' => $evSeq,
+                'event_uid' => (string)($ev['event_uid'] ?? ''),
+                'minute' => $evMin,
+                'hg' => (int)$pm[1],
+                'ag' => (int)$pm[2],
+                'text' => $text,
+            ];
+            $allScoreEvents[] = $parsed;
+            if ($evMin !== null && $evMin >= 90) {
+                $closingCandidates[] = $parsed;
+            }
+        }
+    }
+
+    if ($matchFinalMinute < 90) {
+        $violations[] = 'closing_score_temporal_order_invalid';
+    }
+
+    if (count($closingCandidates) === 0) {
+        $violations[] = 'closing_score_evidence_missing';
+        return [
+            'ok' => false,
+            'match_uid' => $matchUid,
+            'closing_candidates_count' => 0,
+            'closing_event_uid' => null,
+            'closing_minute' => null,
+            'closing_sequence' => null,
+            'closing_goals' => null,
+            'universe_goals' => $uniGoals,
+            'response_goals' => $respGoals,
+            'outbox_goals' => $outGoals,
+            'violations' => $violations,
+        ];
+    }
+
+    if (count($closingCandidates) > 1) {
+        $violations[] = 'closing_score_evidence_conflicting';
+        return [
+            'ok' => false,
+            'match_uid' => $matchUid,
+            'closing_candidates_count' => count($closingCandidates),
+            'closing_event_uid' => null,
+            'closing_minute' => null,
+            'closing_sequence' => null,
+            'closing_goals' => null,
+            'universe_goals' => $uniGoals,
+            'response_goals' => $respGoals,
+            'outbox_goals' => $outGoals,
+            'violations' => $violations,
+        ];
+    }
+
+    $closing = $closingCandidates[0];
+    $closingGoals = [$closing['hg'], $closing['ag']];
+
+    if (!isUuidV4($closing['event_uid']) || $closing['minute'] !== $matchFinalMinute) {
+        $violations[] = 'closing_score_temporal_order_invalid';
+    }
+
+    // Verifica monotonicidade temporal: nenhum evento posterior pode ter minuto menor, nem placar intermediário > final
+    foreach ($events as $idx => $ev) {
+        if ($idx > $closing['index'] && is_array($ev)) {
+            $laterMin = array_key_exists('minuto_jogo', $ev) && is_int($ev['minuto_jogo']) ? $ev['minuto_jogo'] : null;
+            if ($laterMin !== null && $laterMin < $closing['minute']) {
+                $violations[] = 'closing_score_temporal_order_invalid';
+                break;
+            }
+        }
+    }
+    foreach ($allScoreEvents as $se) {
+        if ($se['index'] < $closing['index']) {
+            if (($se['minute'] !== null && $se['minute'] > $closing['minute'])
+                || $se['hg'] > $closing['hg']
+                || $se['ag'] > $closing['ag']
+            ) {
+                $violations[] = 'closing_score_temporal_order_invalid';
+                break;
+            }
+        }
+    }
+
+    // Confronto cruzado mandante × visitante contra universo, resposta e outbox
+    if ($uniGoals !== $closingGoals || $respGoals !== $closingGoals || $outGoals !== $closingGoals) {
+        $violations[] = sprintf(
+            'closing_score_cross_rep_mismatch(closing=%dx%d,uni=%sx%s,resp=%sx%s,out=%sx%s)',
+            $closing['hg'],
+            $closing['ag'],
+            (string)($uniGoals[0] ?? 'null'),
+            (string)($uniGoals[1] ?? 'null'),
+            (string)($respGoals[0] ?? 'null'),
+            (string)($respGoals[1] ?? 'null'),
+            (string)($outGoals[0] ?? 'null'),
+            (string)($outGoals[1] ?? 'null')
+        );
+    }
+
+    return [
+        'ok' => ($violations === []),
+        'match_uid' => $matchUid,
+        'closing_candidates_count' => 1,
+        'closing_event_uid' => $closing['event_uid'],
+        'closing_minute' => $closing['minute'],
+        'closing_sequence' => $closing['sequence'],
+        'closing_goals' => $closingGoals,
+        'universe_goals' => $uniGoals,
+        'response_goals' => $respGoals,
+        'outbox_goals' => $outGoals,
+        'violations' => $violations,
+    ];
+}
+
 function escapeMysqlGrantSchema(string $dbName, bool $partialRevokes): string {
     return $partialRevokes
         ? $dbName
@@ -1214,6 +1371,7 @@ try {
         $outCardinalityOk = count($outRows) >= 1 && count($outRows) <= count($respRows);
         $outSemanticOk = $outCardinalityOk;
         $outErrors = [];
+        $closingScoreCross = null;
         foreach ($outRows as $oi => $oRow) {
             $oKey = (string)($oRow['chave'] ?? '');
             $linkedDec = $decByKey[$oKey] ?? null;
@@ -1461,6 +1619,16 @@ try {
                             if ($colTotalEvents < 1 || $colTotalEvents !== $payTotalEvents || $colTotalEvents !== $countedEvents || $colTotalEvents !== $expectedTotalEvents) {
                                 $rowViolations[] = "total_eventos_mismatch(col={$colTotalEvents},pay={$payTotalEvents},counted={$countedEvents},exp={$expectedTotalEvents})";
                             }
+
+                            // 4.4 Invariante cruzada C6: placar persistido (universo, resposta, outbox) vs evento de encerramento
+                            if (is_array($events)) {
+                                $closingScoreCross = validateClosingScoreCrossInvariant($events, $uniMatch, $lastRespMatch, $mItem);
+                                if (!$closingScoreCross['ok']) {
+                                    foreach ($closingScoreCross['violations'] as $cv) {
+                                        $rowViolations[] = $cv;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1471,9 +1639,10 @@ try {
             }
         }
 
+        $closingCrossOk = is_array($closingScoreCross) && ($closingScoreCross['ok'] ?? false) === true;
         $f10Ok = $decNoDup && $decAllOk && $decExactCount
             && $respNoDup && $respExactCount && $respAllOk && $respLastOk
-            && $outCardinalityOk && $outNoDup && $outSemanticOk;
+            && $outCardinalityOk && $outNoDup && $outSemanticOk && $closingCrossOk;
 
         $initialStateValidation = [
             'ok' => $f10Ok,
@@ -1491,6 +1660,7 @@ try {
             'outNoDup' => $outNoDup,
             'outSemanticOk' => $outSemanticOk,
             'outErrors' => $outErrors,
+            'closing_score_cross_validation' => $closingScoreCross,
         ];
 
         supCheck(
