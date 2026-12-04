@@ -216,6 +216,7 @@ def main() -> int:
                 and proof_p1.get("checks_total") == 13
                 and init_p1.get("ok") is True
                 and init_p1.get("outbox_rows_validated", 0) >= 1
+                and init_p1.get("closing_score_cross_validation", {}).get("ok") is True
                 and miso_p1.get("inventory_complete") is True
                 and miso_p1.get("worker_schema_literal_ok") is True
                 and miso_p1.get("worker_grants_allowlist_ok") is True
@@ -693,6 +694,34 @@ echo json_encode(['auth_dml_ok' => $authSel, 'neighbor_denied' => $nbDenied]);
                     "return str_repeat('b', 40);",
                     "engine_commit_expected_mismatch",
                 ),
+                (
+                    "C6-NEG-1-CORRELATED-SCORE-77-76",
+                    "app/Repository.php",
+                    "$telemetryEnvelope=F01Telemetry::extractEnvelope($before,$next,$action,$input,$commandUid,$key,$receivedAt);",
+                    "if ($action === 'advance' && isset($next['matches']) && is_array($next['matches'])) { foreach ($next['matches'] as &$cm) { if (($cm['status'] ?? '') === 'finalizada' && ($cm['participation_state'] ?? '') === 'SENT_OFF') { $cm['hg'] = 77; $cm['ag'] = 76; } } unset($cm); }\n            $telemetryEnvelope=F01Telemetry::extractEnvelope($before,$next,$action,$input,$commandUid,$key,$receivedAt);",
+                    "closing_score_cross_rep_mismatch",
+                ),
+                (
+                    "C6-NEG-2-CORRELATED-SCORE-PLAUSIBLE",
+                    "app/Repository.php",
+                    "$telemetryEnvelope=F01Telemetry::extractEnvelope($before,$next,$action,$input,$commandUid,$key,$receivedAt);",
+                    "if ($action === 'advance' && isset($next['matches']) && is_array($next['matches'])) { foreach ($next['matches'] as &$cm) { if (($cm['status'] ?? '') === 'finalizada' && ($cm['participation_state'] ?? '') === 'SENT_OFF') { $cm['hg'] = ((int)($cm['hg'] ?? 0)) + 1; $cm['ag'] = ((int)($cm['ag'] ?? 0)) === 0 ? 1 : 0; } } unset($cm); }\n            $telemetryEnvelope=F01Telemetry::extractEnvelope($before,$next,$action,$input,$commandUid,$key,$receivedAt);",
+                    "closing_score_cross_rep_mismatch",
+                ),
+                (
+                    "C6-NEG-3-CLOSING-EVENT-MISSING",
+                    "app/Repository.php",
+                    "$telemetryEnvelope=F01Telemetry::extractEnvelope($before,$next,$action,$input,$commandUid,$key,$receivedAt);",
+                    "if ($action === 'advance' && isset($next['matches']) && is_array($next['matches'])) { foreach ($next['matches'] as &$cm) { if (($cm['status'] ?? '') === 'finalizada' && ($cm['participation_state'] ?? '') === 'SENT_OFF' && is_array($cm['log'] ?? null)) { $cm['log'] = array_values(array_filter($cm['log'], static fn(array $l): bool => !(((int)($l['minute'] ?? 0)) >= 90 && str_starts_with((string)($l['text'] ?? ''), 'Placar:')))); } } unset($cm); }\n            $telemetryEnvelope=F01Telemetry::extractEnvelope($before,$next,$action,$input,$commandUid,$key,$receivedAt);",
+                    "closing_score_evidence_missing",
+                ),
+                (
+                    "C6-NEG-4-CLOSING-EVENT-CONFLICTING",
+                    "app/Repository.php",
+                    "$telemetryEnvelope=F01Telemetry::extractEnvelope($before,$next,$action,$input,$commandUid,$key,$receivedAt);",
+                    "if ($action === 'advance' && isset($next['matches']) && is_array($next['matches'])) { foreach ($next['matches'] as &$cm) { if (($cm['status'] ?? '') === 'finalizada' && ($cm['participation_state'] ?? '') === 'SENT_OFF' && is_array($cm['log'] ?? null)) { $cm['log'][] = ['minute' => 90, 'text' => 'Placar: 9 × 8.']; } } unset($cm); }\n            $telemetryEnvelope=F01Telemetry::extractEnvelope($before,$next,$action,$input,$commandUid,$key,$receivedAt);",
+                    "closing_score_evidence_conflicting",
+                ),
             ]:
                 cdir = tmp / comp_label.lower()
                 crepo = cdir / "repo"
@@ -1070,7 +1099,7 @@ echo json_encode(['auth_dml_ok' => $authSel, 'neighbor_denied' => $nbDenied]);
         print(f"Disposable DB `{db_name}` dropped cleanly.")
 
     print("\n=======================================================")
-    print(f"RESULTADO MATRIZ OPS-CONTRACT-001-G1-C5: {passed} PASS | {failed} FAIL")
+    print(f"RESULTADO MATRIZ OPS-CONTRACT-001-G1-C6: {passed} PASS | {failed} FAIL")
     print("=======================================================")
     return 0 if failed == 0 else 1
 

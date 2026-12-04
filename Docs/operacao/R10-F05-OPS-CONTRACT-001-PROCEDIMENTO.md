@@ -1,6 +1,6 @@
 # R10-F05-OPS-CONTRACT-001 | PROCEDIMENTO DE TRANSIÇÃO DO CONTRATO `rumo10-discipline-f05-v1`
 
-- **Versão:** G1-C5 (Correção residual: integridade semântica integral da telemetria F01, delimitação literal de schema no GRANT com `partial_revokes`, inventário administrativo MySQL fail-closed e procedimento Docker segregado)
+- **Versão:** G1-C6 (Correção focal P1-01: invariante cruzada entre placar persistido em universo/resposta/outbox e evento regulamentar de encerramento da partida)
 - **Publisher G3 preservado:** `9.1.0-consolidated / v9.1.0-01b39cb` (`01b39cb270f965b7c4f4caa1fa0a8ed0694617ac`, zero alterações em `publisher/lib/`)
 - **Runtime funcional preservado:** `7cf2dd8c447cc3dc9ddb8728a0a146d7b1ca80ed` (229 caminhos intactos)
 - **Contratos envolvidos:** `rumo10-development-v3` (preservado) + `rumo10-discipline-f05-v1` (novo)
@@ -12,11 +12,11 @@
 | Componente | Referência / Hash Atual (`main`) | Referência / Hash Candidato (`feat/r10-f05-ops-contract-001`) |
 |---|---|---|
 | **Workflow oficial** | `.github/workflows/production-consolidated.yml` | `.github/workflows/production-consolidated.yml` |
-| **SHA-256 canônico (LF) do workflow** | `f810a72bba7927d21f157306b81b3f746879e19b0c1e68af1b98766dc3707a52` | `7b8ac4cb043368561dc4d0fc3459605a33ee833176c8ffb452e921fae720d982` |
-| **Referência `trusted` do produtor** | `bb654298f52df1e18cc2cef908b545981fad1e9b` | `a9156d8139fd3658f406b3e7e5b1a3822beeb51d` |
-| **Produtor (`publisher/bin/main-release.py`)** | *(baseline main)* | `e389e3fda6b03035a583661bbcd95f7f34ece5449120cc21f2fd8064db22a180` |
+| **SHA-256 canônico (LF) do workflow** | `f810a72bba7927d21f157306b81b3f746879e19b0c1e68af1b98766dc3707a52` | `75b55c10c1b50826c39c6fbb048bea6f02dcf41873dfaf4c6aa377f62a926821` |
+| **Referência `trusted` do produtor** | `bb654298f52df1e18cc2cef908b545981fad1e9b` | `0efb6fb1d8e6ba366ce4caa0e174a905e6bda5aa` |
+| **Produtor (`publisher/bin/main-release.py`)** | *(baseline main)* | `4308d4324ecb56e91c5cd2822f086559a7cf1c67a05f54923587a0b523ed2244` |
 | **Fachada oracle (`f05-writer-oracle.php`)** | *(inexistente)* | `a2daf34153259626a26c4888d54952b50a0bb0bff026e1c8c63763712079a083` |
-| **Supervisor confiável (`f05-oracle-supervisor.php`)** | *(inexistente)* | `1c16720c400363b02d39683b560f69bdc3412b51f6993042aa338c99a2e2051b` |
+| **Supervisor confiável (`f05-oracle-supervisor.php`)** | *(inexistente)* | `0958a5bd394278e800b11c8242b93456f947319682b3e5c9514ab572718b39ea` |
 | **Worker isolado (`f05-oracle-worker.php`)** | *(inexistente)* | `99c60b35f0e4c7f93a21f6b36602998b33a48e03a77d5e243178f334ddfb901c` |
 | **Fixtures sintéticas (`f05-saves.json`)** | *(inexistente)* | `5ffa60edb82ed65fd527a9dd4d686f5a18605603fa7f8a254c0239d8849e11d7` |
 | **Manifesto schema/aux (`f05-aux-manifest.json`)** | *(inexistente)* | `b68cf021911fa2e732511534c8f868fe6a93a714d2a89669c47d35f722839abd` |
@@ -43,9 +43,9 @@
    - No job `artifact` (`ubuntu-latest`) e no procedimento Docker segregado (`publisher/tests/run-f05-docker-cert.sh`), o serviço `mysql:8.0` expõe o socket administrativo `0700` em `/tmp/r10-mysql-admin/mysqld.sock` e remove dinamicamente **todas** as contas não-sistema com `Host <> 'localhost'`.
    - O produtor cria a credencial DML efêmera (`f05_w_<nonce>@%`) com **delimitação literal do schema** (escapando `\`/`_`/`%` quando `@@partial_revokes = OFF`, impedindo correspondência wildcard com schemas vizinhos) e remove-a no `finally`.
    - `auditMysqlAccountInventory()` é estritamente **fail-closed**: qualquer erro (`1142`, visibilidade insuficiente ou estrutura inesperada) em `mysql.user`, `mysql.db`, `mysql.global_grants`, `mysql.role_edges`, `mysql.tables_priv`, `mysql.columns_priv`, `mysql.procs_priv` ou `@@partial_revokes` aborta imediatamente. `F05-13` e `main-release.py` exigem `inventory_complete=true`, `worker_schema_literal_ok=true`, `worker_grants_allowlist_ok=true`, `worker_db_catalog_allowlist_ok=true` e `isolation_nonce` vinculado.
-3. **Integridade transacional (53 colunas / 4 fronteiras) e integridade semântica integral da telemetria F01 (P1-01 / G1-C5):**
+3. **Integridade transacional (53 colunas / 4 fronteiras) e integridade semântica integral da telemetria F01 (P1-01 / G1-C6):**
    - `F05-09` captura todas as 53 colunas das 5 tabelas nas 4 fronteiras.
-   - `F05-10` valida integralmente o estado operacional inicial (`estado='pendente'`, `tentativas=0`, `erro=NULL`, `projected_at_utc=NULL`, timestamps UTC, vínculos com `decisoes` e `respostas`) e **todos os campos projetados do envelope F01** (`matches`: `match_uid`, `mandante`, `visitante`, `gols_mandante`, `gols_visitante`, `temporada_numero`, `competicao_codigo`, `rodada_fase`, `modo_resolucao`, `batch_uid`, `sequencia_no_batch`, `engine_commit`; `appearances`: `appearance_uid`, `carreira_id`, `condicao_escalacao`, `minuto_entrada`, `minuto_saida`, `minutos_jogados`, `estado_participacao`, `nota_atuacao`; `events`: correspondência 1:1 de `event_uid`, `tipo_evento`, `sequencia_partida`, `minuto_jogo`, `dados_evento_json` com `log` e `sound_events`, sem duplicações ou omissões).
+   - `F05-10` valida integralmente o estado operacional inicial (`estado='pendente'`, `tentativas=0`, `erro=NULL`, `projected_at_utc=NULL`, timestamps UTC, vínculos com `decisoes` e `respostas`), todos os campos projetados do envelope F01 (`matches`, `appearances`, `events`) e a **invariante cruzada de placar de encerramento** (`validateClosingScoreCrossInvariant()`): exige exatamente um evento regulamentar `Placar: <H> × <A>.` no minuto final (`>= 90`), valida monotonicidade temporal e confronta `<H> × <A>` (preservando orientação mandante × visitante) simultaneamente contra `rumo10_universos`, `rumo10_f01_respostas` e `rumo10_f01_outbox` (falha fechada diante de ausência, conflito ou divergência).
 
 ---
 

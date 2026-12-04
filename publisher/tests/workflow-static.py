@@ -31,7 +31,7 @@ print('PASS main PR/push separation and distinct manual recovery workflow')
 # change needs a separately authorized policy update, even if ordinary CI passes.
 main_pins = {
     'cron-poc-artifact.yml': 'c792e11fa54bc14827518cc31fa98191a7afa1dde855b1cc0f647137a4ae25fd',
-    'production-consolidated.yml': '7b8ac4cb043368561dc4d0fc3459605a33ee833176c8ffb452e921fae720d982',
+    'production-consolidated.yml': '75b55c10c1b50826c39c6fbb048bea6f02dcf41873dfaf4c6aa377f62a926821',
     'production-recovery-v8.yml': '97178fc030a4cdd75dc0799e884eab5e6ad6d0eb6adf28e93a2246f9711728c6',
     'release62-selective-entry.yml': 'bf34121bbdf85673d000f208bd2256d2b36ae3edd95fa1cbcfea3c355bd2551b',
 }
@@ -43,7 +43,7 @@ for name, expected in main_pins.items():
         content = (r.parent / path).read_bytes().replace(b'\r\n', b'\n')
     observed = hashlib.sha256(content).hexdigest()
     assert observed == expected, f'{path}: tracked-main fence pin differs; expected {expected}, got {observed}'
-assert 'ref: a9156d8139fd3658f406b3e7e5b1a3822beeb51d' in normal
+assert 'ref: 0efb6fb1d8e6ba366ce4caa0e174a905e6bda5aa' in normal
 assert 'DB_ADMIN_SOCKET: /tmp/r10-mysql-admin/mysqld.sock' in normal
 assert '--jobs /tmp/jobs.json --require-f05-contract --require-os-isolation --worker-user nobody' in normal
 print('PASS tracked-main workflow pins and trusted producer reference')
