@@ -421,9 +421,13 @@ function validateClosingScoreCrossInvariant(
         $violations[] = 'closing_score_temporal_order_invalid';
     }
 
-    // Verifica monotonicidade temporal: nenhum evento posterior pode ter minuto menor, nem placar intermediário > final
+    // Verifica monotonicidade temporal entre eventos de log da partida (excluindo bloco sound_events audio_* que F01Telemetry serializa após o log)
     foreach ($events as $idx => $ev) {
         if ($idx > $closing['index'] && is_array($ev)) {
+            $evType = (string)($ev['tipo_evento'] ?? '');
+            if (str_starts_with($evType, 'audio_')) {
+                continue;
+            }
             $laterMin = array_key_exists('minuto_jogo', $ev) && is_int($ev['minuto_jogo']) ? $ev['minuto_jogo'] : null;
             if ($laterMin !== null && $laterMin < $closing['minute']) {
                 $violations[] = 'closing_score_temporal_order_invalid';
