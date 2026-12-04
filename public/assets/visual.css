@@ -771,6 +771,78 @@ main.container {
   letter-spacing: 0.2px;
 }
 
+/* C02 / C03 — Cartões CSS e hierarquia visual disciplinar */
+.disc-card {
+  display: inline-block;
+  width: 9px;
+  height: 13px;
+  border-radius: 2px;
+  vertical-align: -2px;
+  flex-shrink: 0;
+  box-sizing: border-box;
+}
+.disc-card--yellow {
+  background: #facc15;
+  border: 1px solid #eab308;
+  box-shadow: 0 0 4px rgba(250, 204, 21, 0.45);
+}
+.disc-card--red {
+  background: #ef4444;
+  border: 1px solid #dc2626;
+  box-shadow: 0 0 4px rgba(239, 68, 68, 0.5);
+}
+.disc-card-pair {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: -2px;
+  margin-right: 2px;
+}
+.disc-card-pair .disc-card--red {
+  margin-left: -3px;
+  transform: rotate(8deg);
+}
+.disc-foul-badge {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #94a3b8;
+  vertical-align: 0;
+  margin-right: 2px;
+}
+.disc-event-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin: 5px 0;
+  line-height: 1.35;
+}
+.disc-actor--protagonist {
+  font-weight: 700;
+  color: var(--lime);
+}
+.disc-you-badge {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.3px;
+  text-transform: uppercase;
+  background: rgba(215, 255, 96, 0.2);
+  color: var(--lime);
+  border: 1px solid rgba(215, 255, 96, 0.4);
+}
+.disc-actor--teammate {
+  font-weight: 700;
+  color: var(--text, #eef5f0);
+}
+.disc-actor--opponent {
+  font-weight: 400;
+  color: var(--muted, #a8bdc6);
+}
+
 .score-center {
   display: flex;
   flex-direction: column;

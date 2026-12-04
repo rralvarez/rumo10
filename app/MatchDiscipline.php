@@ -8,10 +8,32 @@ declare(strict_types=1);
  */
 final class MatchDiscipline {
     /**
+     * Política disciplinar universal provisória do jogo (C06 / R10-F05-HOM-001-R2).
+     * Centralizada, parametrizável e versionada, distinguida dos regulamentos oficiais das competições
+     * e preparada para substituição futura por regras específicas provenientes do RumoHub.
+     */
+    public const PROVISIONAL_POLICY_VERSION = 'rumo10-discipline-universal-v1';
+    public const PROVISIONAL_UNIVERSAL_POLICY = [
+        'policy_version' => self::PROVISIONAL_POLICY_VERSION,
+        'policy_origin' => 'provisional_universal_game_policy',
+        'yellow_suspension_threshold' => 3,
+        'yellow_accumulation_suspension' => 1,
+        'second_yellow_suspension' => 1,
+        'direct_red_suspension' => 1,
+    ];
+
+    /**
      * Verifica se o atleta possui suspensão ativa para a partida da competição informada.
      */
     public static function isSuspended(array $g, string $competitionId): bool {
         return (int)($g['disciplinary'][$competitionId]['pending_suspension'] ?? 0) > 0;
+    }
+
+    /**
+     * Verifica se um atleta coletivo específico (companheiro ou adversário) possui suspensão ativa na competição.
+     */
+    public static function isCollectiveAthleteSuspended(array $g, string $competitionId, string $club, string $athleteId): bool {
+        return (int)($g['collective_disciplinary'][$competitionId][$club][$athleteId]['pending_suspension'] ?? 0) > 0;
     }
 
     /**
@@ -22,13 +44,23 @@ final class MatchDiscipline {
     }
 
     /**
-     * Consulta os parâmetros regulamentares da competição específica
+     * Consulta os parâmetros regulamentares da competição específica.
+     * Quando a competição possui regulamento específico cadastrado (ou futuramente via RumoHub),
+     * retorna esse regulamento com policy_origin='competition_specific_official'.
+     * Na ausência de regulamento específico, aplica a política universal provisória versionada do jogo (C06).
      */
     public static function competitionRules(string $competitionId): array {
         $catalog = class_exists('Competition') ? Competition::catalog() : [];
-        return $catalog[$competitionId]['disciplinary'] 
-            ?? $catalog[$competitionId]['rules']['disciplinary'] 
+        $specific = $catalog[$competitionId]['disciplinary']
+            ?? $catalog[$competitionId]['rules']['disciplinary']
             ?? [];
+        if (is_array($specific) && $specific !== []) {
+            return $specific + [
+                'policy_origin' => 'competition_specific_official',
+                'policy_version' => (string)($specific['policy_version'] ?? 'competition-catalog-v1'),
+            ];
+        }
+        return self::PROVISIONAL_UNIVERSAL_POLICY;
     }
 
     private const BEHAVIORAL_CONTEXTS = ['simulation', 'dissent', 'argument'];
@@ -493,23 +525,70 @@ final class MatchDiscipline {
     }
 
     /**
-     * Inicializa slots abstratos de atletas da equipe (sem nomes fictícios) para garantir
-     * continuidade disciplinar coletiva (1º amarelo antes do 2º; atleta expulso não recebe novos cartões).
+     * Inicializa slots de atletas da equipe vinculando-os de maneira persistente aos elencos existentes
+     * (ClubSquad::players), respeitando atletas coletivos suspensos na competição (C01 / C07).
+     * Garante que 1º e 2º amarelo do mesmo slot pertençam sempre ao mesmo atleta e que atleta expulso não receba novos cartões.
      */
-    private static function ensureCollectiveState(array &$m, string $ownSide): void {
+    private static function ensureCollectiveState(array &$m, string $ownSide, ?array $g = null): void {
         if (!isset($m['collective_discipline_state']) || !is_array($m['collective_discipline_state'])) {
             $m['collective_discipline_state'] = [];
         }
+        $cid = (string)($m['competition'] ?? ($g['competition_id'] ?? 'legacy'));
+        $protagNameLower = mb_strtolower(trim((string)($g['name'] ?? '')));
+
         foreach (['home', 'away'] as $side) {
             if (!isset($m['collective_discipline_state'][$side]['slots'])) {
                 $prefix = ($side === 'home') ? 'H' : 'A';
                 // 10 companheiros no lado do protagonista; 11 adversários no lado oposto
                 $count = ($side === $ownSide) ? 10 : 11;
                 $slots = [];
-                for ($i = 1; $i <= $count; $i++) {
-                    $slots[$prefix . $i] = 0;
+                $rosterBind = [];
+                $suspendedList = [];
+                $club = (string)($m[$side] ?? '');
+
+                $eligiblePlayers = [];
+                if ($club !== '' && class_exists('ClubSquad')) {
+                    try {
+                        $squad = ClubSquad::players($club);
+                        usort($squad, static fn(array $a, array $b): int => ((int)($b['overall'] ?? 0) <=> (int)($a['overall'] ?? 0)) ?: strcmp((string)($a['id'] ?? ''), (string)($b['id'] ?? '')));
+                        foreach ($squad as $pl) {
+                            $aid = (string)($pl['id'] ?? '');
+                            $aname = trim((string)($pl['name'] ?? ''));
+                            if ($aid === '' || $aname === '') {
+                                continue;
+                            }
+                            if ($side === $ownSide && $protagNameLower !== '' && mb_strtolower($aname) === $protagNameLower) {
+                                continue;
+                            }
+                            if ($g !== null && self::isCollectiveAthleteSuspended($g, $cid, $club, $aid)) {
+                                $suspendedList[] = ['athlete_id' => $aid, 'athlete_name' => $aname];
+                                continue;
+                            }
+                            $eligiblePlayers[] = ['athlete_id' => $aid, 'athlete_name' => $aname];
+                        }
+                    } catch (Throwable) {
+                        $eligiblePlayers = [];
+                    }
                 }
-                $m['collective_discipline_state'][$side] = ['slots' => $slots, 'expelled' => []];
+
+                for ($i = 1; $i <= $count; $i++) {
+                    $sid = $prefix . $i;
+                    $slots[$sid] = 0;
+                    if (isset($eligiblePlayers[$i - 1])) {
+                        $rosterBind[$sid] = $eligiblePlayers[$i - 1];
+                    }
+                }
+                $m['collective_discipline_state'][$side] = [
+                    'slots' => $slots,
+                    'expelled' => [],
+                    'roster' => $rosterBind,
+                ];
+                if ($suspendedList !== []) {
+                    $m['suspended_collective_athletes'] = is_array($m['suspended_collective_athletes'] ?? null)
+                        ? $m['suspended_collective_athletes']
+                        : [];
+                    $m['suspended_collective_athletes'][$side] = $suspendedList;
+                }
             }
         }
     }
@@ -549,7 +628,7 @@ final class MatchDiscipline {
         // B01/R4: captura baseline legada antes de inicializar ledger sem descartar dados anteriores
         self::ensureLedgerInitialized($m, $g);
         $ownSide = self::protagonistSide($g, $m);
-        self::ensureCollectiveState($m, $ownSide);
+        self::ensureCollectiveState($m, $ownSide, $g);
 
         // Referência documental Competition::simulate(): ~2,2/2,5 amarelos e 1/11 (~9,09%) vermelhos por equipe em 90'
         $pRedPerMin = (int)round((1.0 - exp(-(-log(1.0 - (1.0 / 11.0))) / 90.0)) * 100000.0);
@@ -583,11 +662,15 @@ final class MatchDiscipline {
                 $bookedThisMin = null;
                 if ($activeClean !== [] && random_int(1, 100000) <= $pY) {
                     $slotId = $activeClean[random_int(0, count($activeClean) - 1)];
-                    $recorded = self::recordTeamEvent($m, $side, $actor, $evMinute, 'yellow', 'team_foul', "min:{$evMinute}:{$side}:y:{$slotId}", true, $slotId);
+                    $bound = $stateRef['roster'][$slotId] ?? null;
+                    $aId = is_array($bound) ? (string)($bound['athlete_id'] ?? '') : null;
+                    $aName = is_array($bound) ? (string)($bound['athlete_name'] ?? '') : null;
+                    $recorded = self::recordTeamEvent($m, $side, $actor, $evMinute, 'yellow', 'team_foul', "min:{$evMinute}:{$side}:y:{$slotId}", true, $slotId, $aId ?: null, $aName ?: null);
                     if ($recorded['recorded']) {
                         $stateRef['slots'][$slotId] = 1;
                         $bookedThisMin = $slotId;
-                        $descY = "Cartão amarelo! Um jogador de {$teamName} comete falta e é advertido pela arbitragem.";
+                        $actorDesc = ($aName !== null && $aName !== '') ? "{$aName} ({$teamName})" : "Um jogador de {$teamName}";
+                        $descY = "Cartão amarelo! {$actorDesc} comete falta e é advertido pela arbitragem.";
                         $m['log'][] = ['minute' => $evMinute, 'text' => $descY, 'source' => 'collective_discipline'];
                     }
                 }
@@ -609,15 +692,19 @@ final class MatchDiscipline {
                         $slotId = $pool[random_int(0, count($pool) - 1)];
                         $cardType = 'direct_red';
                     }
-                    $recorded = self::recordTeamEvent($m, $side, $actor, $evMinute, $cardType, 'team_expulsion', "min:{$evMinute}:{$side}:r:{$slotId}", true, $slotId);
+                    $bound = $stateRef['roster'][$slotId] ?? null;
+                    $aId = is_array($bound) ? (string)($bound['athlete_id'] ?? '') : null;
+                    $aName = is_array($bound) ? (string)($bound['athlete_name'] ?? '') : null;
+                    $recorded = self::recordTeamEvent($m, $side, $actor, $evMinute, $cardType, 'team_expulsion', "min:{$evMinute}:{$side}:r:{$slotId}", true, $slotId, $aId ?: null, $aName ?: null);
                     if ($recorded['recorded']) {
                         if ($cardType === 'second_yellow') {
                             $stateRef['slots'][$slotId] = 2;
                         }
                         $stateRef['expelled'][] = $slotId;
+                        $actorDesc = ($aName !== null && $aName !== '') ? "{$aName} ({$teamName})" : "Um jogador de {$teamName}";
                         $desc = $cardType === 'second_yellow'
-                            ? "Expulsão! Um jogador de {$teamName} recebe o segundo cartão amarelo e vai para o chuveiro."
-                            : "Cartão vermelho direto! Um jogador de {$teamName} é expulso da partida.";
+                            ? "Expulsão! {$actorDesc} recebe o segundo cartão amarelo e vai para o chuveiro."
+                            : "Cartão vermelho direto! {$actorDesc} é expulso da partida.";
                         $m['log'][] = ['minute' => $evMinute, 'text' => $desc, 'source' => 'collective_discipline'];
                     }
                 }
@@ -641,7 +728,9 @@ final class MatchDiscipline {
         string $infractionType = 'team_foul',
         ?string $occurrenceKey = null,
         bool $onField = true,
-        ?string $actorSlot = null
+        ?string $actorSlot = null,
+        ?string $athleteId = null,
+        ?string $athleteName = null
     ): array {
         $side = ($side === 'away') ? 'away' : 'home';
         $actor = in_array($actor, ['teammate', 'opponent'], true) ? $actor : 'opponent';
@@ -662,6 +751,12 @@ final class MatchDiscipline {
             'on_field' => $onField,
             'is_foul' => true,
         ];
+        if ($athleteId !== null && $athleteId !== '') {
+            $event['athlete_id'] = $athleteId;
+        }
+        if ($athleteName !== null && $athleteName !== '') {
+            $event['athlete_name'] = $athleteName;
+        }
         return self::appendEvent($m, $event);
     }
 
@@ -985,9 +1080,16 @@ final class MatchDiscipline {
         ];
         $disp = &$g['disciplinary'][$cid];
 
-        // Se estava cumprindo suspensão nesta competição, decrementa
+        $rules = self::competitionRules($cid);
+        $disp['policy_origin'] = (string)($rules['policy_origin'] ?? 'provisional_universal_game_policy');
+        $disp['policy_version'] = (string)($rules['policy_version'] ?? self::PROVISIONAL_POLICY_VERSION);
+
+        // Processa cumprimento e acúmulo de suspensões coletivas (companheiros e adversários nominalmente vinculados)
+        self::processCollectiveMatchEnd($g, $m, $cid, $rules);
+
+        // Se estava cumprindo suspensão nesta competição (partida válida finalizada), decrementa
         if (($m['participation_state'] ?? '') === MatchParticipation::STATE_SUSPENDED) {
-            if ($disp['pending_suspension'] > 0) {
+            if (($m['status'] ?? 'finalizada') === 'finalizada' && $disp['pending_suspension'] > 0) {
                 $disp['pending_suspension']--;
                 $disp['suspensions_served']++;
                 if ($disp['pending_suspension'] === 0) {
@@ -999,7 +1101,6 @@ final class MatchDiscipline {
             return;
         }
 
-        $rules = self::competitionRules($cid);
         $st = $m['stats'] ?? [];
         $yellows = (int)($st['yellow_cards'] ?? 0);
         $classification = self::classifyExpulsion($m);
@@ -1085,5 +1186,109 @@ final class MatchDiscipline {
             }
         }
         $m['disciplinary_processed'] = true;
+    }
+
+    /**
+     * Reconcilia suspensões e acúmulo de amarelos por atleta coletivo (companheiros e adversários)
+     * e por competição, garantindo cumprimento de 1 partida e elegibilidade posterior sem duplicidade (C06 / C07).
+     */
+    private static function processCollectiveMatchEnd(array &$g, array $m, string $cid, array $rules): void {
+        $g['collective_disciplinary'] = is_array($g['collective_disciplinary'] ?? null) ? $g['collective_disciplinary'] : [];
+        $g['collective_disciplinary'][$cid] = is_array($g['collective_disciplinary'][$cid] ?? null) ? $g['collective_disciplinary'][$cid] : [];
+
+        // 1. Desconta 1 partida de suspensão dos atletas coletivos que cumpriram suspensão nesta partida válida
+        if (($m['status'] ?? 'finalizada') === 'finalizada' && !empty($m['suspended_collective_athletes']) && is_array($m['suspended_collective_athletes'])) {
+            foreach (['home', 'away'] as $side) {
+                $club = (string)($m[$side] ?? '');
+                if ($club === '' || empty($m['suspended_collective_athletes'][$side])) {
+                    continue;
+                }
+                foreach ($m['suspended_collective_athletes'][$side] as $sa) {
+                    $aid = (string)($sa['athlete_id'] ?? '');
+                    if ($aid === '') {
+                        continue;
+                    }
+                    $rec = &$g['collective_disciplinary'][$cid][$club][$aid];
+                    if (is_array($rec) && (int)($rec['pending_suspension'] ?? 0) > 0) {
+                        $rec['pending_suspension']--;
+                        $rec['suspensions_served'] = (int)($rec['suspensions_served'] ?? 0) + 1;
+                        if ($rec['pending_suspension'] === 0) {
+                            $rec['suspension_reason'] = '';
+                            $rec['regulatory_status'] = 'regular';
+                        }
+                    }
+                    unset($rec);
+                }
+            }
+        }
+
+        // 2. Acumula cartões e aplica suspensões aos atletas coletivos punidos nesta partida
+        $events = is_array($m['disciplinary_events'] ?? null) ? $m['disciplinary_events'] : [];
+        if ($events === []) {
+            return;
+        }
+        $byAthlete = [];
+        foreach ($events as $ev) {
+            if (!is_array($ev) || ($ev['actor'] ?? '') === 'protagonist') {
+                continue;
+            }
+            $aid = (string)($ev['athlete_id'] ?? '');
+            $card = $ev['card'] ?? null;
+            if ($aid === '' || !is_string($card)) {
+                continue;
+            }
+            $side = (($ev['side'] ?? 'home') === 'away') ? 'away' : 'home';
+            $club = (string)($m[$side] ?? '');
+            if ($club === '') {
+                continue;
+            }
+            $key = $club . '|' . $aid;
+            $byAthlete[$key] ??= ['club' => $club, 'athlete_id' => $aid, 'athlete_name' => (string)($ev['athlete_name'] ?? ''), 'yellow' => 0, 'second_yellow' => 0, 'direct_red' => 0];
+            if ($card === 'yellow') $byAthlete[$key]['yellow']++;
+            elseif ($card === 'second_yellow') $byAthlete[$key]['second_yellow']++;
+            elseif ($card === 'direct_red') $byAthlete[$key]['direct_red']++;
+        }
+
+        foreach ($byAthlete as $info) {
+            $club = $info['club'];
+            $aid = $info['athlete_id'];
+            $g['collective_disciplinary'][$cid][$club] = is_array($g['collective_disciplinary'][$cid][$club] ?? null) ? $g['collective_disciplinary'][$cid][$club] : [];
+            $g['collective_disciplinary'][$cid][$club][$aid] = is_array($g['collective_disciplinary'][$cid][$club][$aid] ?? null)
+                ? $g['collective_disciplinary'][$cid][$club][$aid]
+                : [
+                    'athlete_name' => $info['athlete_name'],
+                    'yellow_accumulated' => 0,
+                    'pending_suspension' => 0,
+                    'suspension_reason' => '',
+                    'suspensions_served' => 0,
+                    'regulatory_status' => 'regular',
+                    'policy_origin' => (string)($rules['policy_origin'] ?? 'provisional_universal_game_policy'),
+                    'policy_version' => (string)($rules['policy_version'] ?? self::PROVISIONAL_POLICY_VERSION),
+                ];
+            $rec = &$g['collective_disciplinary'][$cid][$club][$aid];
+
+            if ($info['direct_red'] > 0 && isset($rules['direct_red_suspension']) && (int)$rules['direct_red_suspension'] > 0) {
+                $games = (int)$rules['direct_red_suspension'];
+                $rec['pending_suspension'] += $games;
+                $rec['suspension_reason'] = 'Cartão vermelho direto (' . $games . ' partida' . ($games > 1 ? 's' : '') . ')';
+                $rec['regulatory_status'] = 'suspended';
+            } elseif ($info['second_yellow'] > 0 && isset($rules['second_yellow_suspension']) && (int)$rules['second_yellow_suspension'] > 0) {
+                $games = (int)$rules['second_yellow_suspension'];
+                $rec['pending_suspension'] += $games;
+                $rec['suspension_reason'] = 'Expulsão por segundo cartão amarelo (' . $games . ' partida' . ($games > 1 ? 's' : '') . ')';
+                $rec['regulatory_status'] = 'suspended';
+            } elseif ($info['yellow'] === 1) {
+                $threshold = $rules['yellow_suspension_threshold'] ?? null;
+                $rec['yellow_accumulated']++;
+                if ($threshold !== null && $threshold > 0 && $rec['yellow_accumulated'] >= $threshold) {
+                    $games = (int)($rules['yellow_accumulation_suspension'] ?? 1);
+                    $rec['pending_suspension'] += $games;
+                    $rec['suspension_reason'] = 'Acúmulo de cartões amarelos (' . $threshold . ' amarelos)';
+                    $rec['regulatory_status'] = 'suspended';
+                    $rec['yellow_accumulated'] = 0;
+                }
+            }
+            unset($rec);
+        }
     }
 }

@@ -225,7 +225,7 @@ final class PlayMode {
             $mTeamY = (int)($m['home_yellow'] ?? 0) + (int)($m['away_yellow'] ?? 0);
             $mTeamR = (int)($m['home_red'] ?? 0) + (int)($m['away_red'] ?? 0);
             if ($mTeamY > 0 || $mTeamR > 0) {
-                $mLine .= ' · partida: 🟨 ' . e($mTeamY) . ' / 🟥 ' . e($mTeamR);
+                $mLine .= ' · partida: ' . Presentation::cardBadgeHtml('yellow') . ' ' . e($mTeamY) . ' / ' . Presentation::cardBadgeHtml('direct_red') . ' ' . e($mTeamR);
             }
             echo '<p><b>'.e(ClubBadge::name($m['home']).' '.$m['hg'].' × '.$m['ag'].' '.ClubBadge::name($m['away'])).'</b><br><small>'.$mLine.'</small></p>';
             if($r['mode']==='expresso')MatchExperience::render($m);
@@ -237,7 +237,7 @@ final class PlayMode {
                 }
             }
             foreach($discItems as $di) {
-                echo '<p class="pace-highlight" data-discipline-highlight="'.e($di['card'] ?? 'foul').'">'.e($di['minute']).'′ '.e($di['text']).'</p>';
+                echo '<p class="pace-highlight disc-event-line" data-discipline-highlight="'.e($di['card'] ?? 'foul').'" data-discipline-actor="'.e($di['actor']).'"><b>'.e($di['minute']).'′</b> '.Presentation::renderDisciplinaryEventHtml($di).'</p>';
             }
         }
         echo '</details></article>';
