@@ -467,6 +467,12 @@ final class Presentation {
         echo '<div class="player-stats-counts">';
         echo '<span>⚽ <b data-stat="goals">'.e($m['stats']['goals'] ?? 0).'</b> seus gols</span>';
         echo '<span>↗ <b data-stat="assists">'.e($m['stats']['assists'] ?? 0).'</b> assistências</span>';
+        $liveY = (int)($m['stats']['yellow_cards'] ?? 0);
+        $liveR = (int)($m['stats']['red_cards'] ?? 0);
+        $liveF = (int)($m['stats']['fouls'] ?? 0);
+        if ($liveF > 0) echo '<span>⚑ <b data-stat="fouls">'.e($liveF).'</b> '.($liveF === 1 ? 'falta' : 'faltas').'</span>';
+        if ($liveY > 0) echo '<span>🟨 <b data-stat="yellow_cards">'.e($liveY).'</b></span>';
+        if ($liveR > 0) echo '<span>🟥 <b data-stat="red_cards">'.e($liveR).'</b></span>';
         echo '</div>';
         echo '</div>';
         echo '</article>';
@@ -544,6 +550,116 @@ final class Presentation {
         }
 
         return '<span class="team-red-cards" role="img" aria-label="' . e($label) . '" title="' . e($label) . '" data-side="' . e($side) . '" data-red-total="' . e($totalRed) . '" data-red-field="' . e($onFieldReds) . '" data-red-off="' . e($offFieldReds) . '" data-red-unknown="' . e($unknownReds) . '">' . $pips . '</span>';
+    }
+
+    /**
+     * Formata os eventos disciplinares reais registrados na partida (sem inventar ocorrências ou identidades).
+     *
+     * @return list<array{minute:int,card:?string,icon:string,label:string,team:string,actor_label:string,off_field:bool,text:string}>
+     */
+    public static function formatDisciplinaryEvents(array $g, array $m): array {
+        $events = is_array($m['disciplinary_events'] ?? null) ? $m['disciplinary_events'] : [];
+        if ($events === []) {
+            return [];
+        }
+        $homeName = ClubBadge::name((string)($m['home'] ?? 'Mandante'));
+        $awayName = ClubBadge::name((string)($m['away'] ?? 'Visitante'));
+        $protagName = trim((string)($g['name'] ?? ''));
+        $seen = [];
+        $items = [];
+        foreach ($events as $idx => $ev) {
+            if (!is_array($ev)) {
+                continue;
+            }
+            $card = isset($ev['card']) && is_string($ev['card']) ? $ev['card'] : null;
+            $isFoul = !empty($ev['is_foul']);
+            if ($card === null && !$isFoul) {
+                continue;
+            }
+            $dedupKey = (string)($ev['id'] ?? ($ev['occurrence_key'] ?? 'idx:' . $idx));
+            if (isset($seen[$dedupKey])) {
+                continue;
+            }
+            $seen[$dedupKey] = true;
+
+            $minute = max(0, (int)($ev['minute'] ?? 0));
+            $side = (($ev['side'] ?? 'home') === 'away') ? 'away' : 'home';
+            $team = ($side === 'away') ? $awayName : $homeName;
+            $actor = (string)($ev['actor'] ?? '');
+            if ($actor === 'protagonist') {
+                $actorLabel = ($protagName !== '') ? $protagName : 'Você';
+            } elseif ($actor === 'teammate') {
+                $actorLabel = 'Companheiro';
+            } elseif ($actor === 'opponent') {
+                $actorLabel = 'Adversário';
+            } else {
+                $actorLabel = 'Atleta';
+            }
+
+            $offField = ($card !== null && array_key_exists('on_field', $ev) && empty($ev['on_field']));
+            if ($card === 'yellow') {
+                $icon = '🟨';
+                $label = 'Cartão amarelo';
+            } elseif ($card === 'second_yellow') {
+                $icon = '🟨🟥';
+                $label = 'Expulsão (2º amarelo)';
+            } elseif ($card === 'direct_red') {
+                $icon = '🟥';
+                $label = 'Cartão vermelho direto';
+            } else {
+                $icon = '⚑';
+                $label = 'Falta cometida';
+            }
+            $suffix = $offField ? ' (fora de campo)' : '';
+            $text = "{$icon} {$label}{$suffix} — {$team} ({$actorLabel})";
+
+            $items[] = [
+                'minute' => $minute,
+                'order' => $idx,
+                'card' => $card,
+                'icon' => $icon,
+                'label' => $label,
+                'team' => $team,
+                'actor_label' => $actorLabel,
+                'off_field' => $offField,
+                'text' => $text,
+            ];
+        }
+
+        usort($items, static fn(array $a, array $b): int => ($a['minute'] <=> $b['minute']) ?: ($a['order'] <=> $b['order']));
+        return array_map(static function (array $item): array {
+            unset($item['order']);
+            return $item;
+        }, $items);
+    }
+
+    /**
+     * Exibe os eventos disciplinares efetivamente ocorridos durante a partida ou no resumo final,
+     * aproveitando o componente visual existente (.match-radio / .panel).
+     */
+    public static function matchDisciplineFeed(array $g, array $m, bool $open = true): void {
+        $items = self::formatDisciplinaryEvents($g, $m);
+        $totYellow = (int)($m['home_yellow'] ?? 0) + (int)($m['away_yellow'] ?? 0);
+        $totRed = (int)($m['home_red'] ?? 0) + (int)($m['away_red'] ?? 0);
+        if ($items === [] && $totYellow === 0 && $totRed === 0) {
+            return;
+        }
+        $summaryParts = [];
+        if ($totYellow > 0) $summaryParts[] = '🟨 ' . $totYellow . ' ' . ($totYellow === 1 ? 'amarelo' : 'amarelos');
+        if ($totRed > 0) $summaryParts[] = '🟥 ' . $totRed . ' ' . ($totRed === 1 ? 'vermelho' : 'vermelhos');
+        if ($summaryParts === []) $summaryParts[] = count($items) . ' ' . (count($items) === 1 ? 'falta' : 'faltas');
+        $summaryLabel = 'Disciplina da partida · ' . implode(' · ', $summaryParts);
+
+        echo '<details class="panel match-radio match-discipline-feed" data-discipline-feed="true"'.($open ? ' open' : '').'>';
+        echo '<summary>'.e($summaryLabel).'</summary>';
+        if ($items !== []) {
+            foreach ($items as $it) {
+                echo '<p data-discipline-event="'.e($it['card'] ?? 'foul').'"><b>'.e($it['minute']).'′</b> '.e($it['text']).'</p>';
+            }
+        } else {
+            echo '<p class="subtle">Totais registrados na partida: '.e(implode(' · ', $summaryParts)).'.</p>';
+        }
+        echo '</details>';
     }
 
     public static function radio(array $m): void {

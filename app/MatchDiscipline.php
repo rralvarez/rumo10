@@ -587,6 +587,8 @@ final class MatchDiscipline {
                     if ($recorded['recorded']) {
                         $stateRef['slots'][$slotId] = 1;
                         $bookedThisMin = $slotId;
+                        $descY = "Cartão amarelo! Um jogador de {$teamName} comete falta e é advertido pela arbitragem.";
+                        $m['log'][] = ['minute' => $evMinute, 'text' => $descY, 'source' => 'collective_discipline'];
                     }
                 }
 

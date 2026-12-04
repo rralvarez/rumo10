@@ -82,6 +82,11 @@ final class PlayMode {
                     'participation'=>$part,
                     'stats'=>$m['stats'],
                     'log'=>$m['log'],
+                    'disciplinary_events'=>$m['disciplinary_events']??[],
+                    'home_yellow'=>(int)($m['home_yellow']??0),
+                    'away_yellow'=>(int)($m['away_yellow']??0),
+                    'home_red'=>(int)($m['home_red']??0),
+                    'away_red'=>(int)($m['away_red']??0),
                     'experience'=>$m['experience']??null,
                     'resolved_penalties'=>$m['resolved_penalties']??[],
                 ];
@@ -197,6 +202,7 @@ final class PlayMode {
             } elseif (!$last['stats']['minutes']) {
                 echo '<p class="subtle">Você não entrou em campo nesta partida.</p>';
             }
+            Presentation::matchDisciplineFeed($g, $last, true);
         } else {
             echo '<h2>'.count($r['matches']).' jogos simulados</h2><p>Temporada '.$r['season'].' · '.e(self::PLANS[$r['plan']][0]).'</p>';
             self::renderSeasonSummary($r);
@@ -214,11 +220,25 @@ final class PlayMode {
             if ($mRole !== '') $mLine .= ' · ' . e($mRole);
             if (!empty($mp['played'])) $mLine .= ' (' . e($mp['minutes']) . '′)';
             if (!empty($mp['has_discipline_detail']) && (($mp['yellow_cards'] ?? 0) > 0 || ($mp['red_cards'] ?? 0) > 0)) {
-                $mLine .= ' · CA ' . e($mp['yellow_cards'] ?? 0) . ' / CV ' . e($mp['red_cards'] ?? 0);
+                $mLine .= ' · você: CA ' . e($mp['yellow_cards'] ?? 0) . ' / CV ' . e($mp['red_cards'] ?? 0);
+            }
+            $mTeamY = (int)($m['home_yellow'] ?? 0) + (int)($m['away_yellow'] ?? 0);
+            $mTeamR = (int)($m['home_red'] ?? 0) + (int)($m['away_red'] ?? 0);
+            if ($mTeamY > 0 || $mTeamR > 0) {
+                $mLine .= ' · partida: 🟨 ' . e($mTeamY) . ' / 🟥 ' . e($mTeamR);
             }
             echo '<p><b>'.e(ClubBadge::name($m['home']).' '.$m['hg'].' × '.$m['ag'].' '.ClubBadge::name($m['away'])).'</b><br><small>'.$mLine.'</small></p>';
             if($r['mode']==='expresso')MatchExperience::render($m);
-            foreach($m['log'] as $l)if(str_contains($l['text'],'Gol do seu jogador!') || str_contains($l['text'],'assistência!'))echo '<p class="pace-highlight">'.e($l['minute']).'′ '.e($l['text']).'</p>';
+            $discItems = Presentation::formatDisciplinaryEvents($g, $m);
+            foreach($m['log'] as $l) {
+                $txt = (string)($l['text'] ?? '');
+                if(str_contains($txt,'Gol do seu jogador!') || str_contains($txt,'assistência!')) {
+                    echo '<p class="pace-highlight">'.e($l['minute']).'′ '.e($txt).'</p>';
+                }
+            }
+            foreach($discItems as $di) {
+                echo '<p class="pace-highlight" data-discipline-highlight="'.e($di['card'] ?? 'foul').'">'.e($di['minute']).'′ '.e($di['text']).'</p>';
+            }
         }
         echo '</details></article>';
     }
