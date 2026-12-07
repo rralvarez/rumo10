@@ -698,9 +698,25 @@ main.container {
   max-width: 100%;
 }
 
+.team-meta-flags {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+  max-width: 100%;
+}
+
+.team-home .team-meta-flags {
+  justify-content: flex-end;
+}
+
+.team-away .team-meta-flags {
+  justify-content: flex-start;
+}
+
 .team-user-pill {
   display: inline-block;
-  margin-top: 2px;
   font-size: 9px;
   font-weight: 700;
   text-transform: uppercase;
@@ -710,6 +726,121 @@ main.container {
   background: rgba(215, 255, 96, 0.18);
   color: var(--lime);
   border: 1px solid rgba(215, 255, 96, 0.3);
+}
+
+.team-red-cards {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.32);
+  line-height: 1;
+}
+
+.red-card-pip {
+  display: inline-block;
+  width: 7px;
+  height: 10px;
+  border-radius: 1.5px;
+  flex-shrink: 0;
+}
+
+.red-card-pip--field {
+  background: #ef4444;
+  box-shadow: 0 0 4px rgba(239, 68, 68, 0.55);
+}
+
+.red-card-pip--bench {
+  background: transparent;
+  border: 1.5px solid #f87171;
+  box-sizing: border-box;
+}
+
+.red-card-pip--unknown {
+  background: rgba(239, 68, 68, 0.72);
+  border: 1px solid #fca5a5;
+  box-sizing: border-box;
+}
+
+.red-card-count {
+  font-size: 9px;
+  font-weight: 800;
+  color: #fca5a5;
+  letter-spacing: 0.2px;
+}
+
+/* C02 / C03 — Cartões CSS e hierarquia visual disciplinar */
+.disc-card {
+  display: inline-block;
+  width: 9px;
+  height: 13px;
+  border-radius: 2px;
+  vertical-align: -2px;
+  flex-shrink: 0;
+  box-sizing: border-box;
+}
+.disc-card--yellow {
+  background: #facc15;
+  border: 1px solid #eab308;
+  box-shadow: 0 0 4px rgba(250, 204, 21, 0.45);
+}
+.disc-card--red {
+  background: #ef4444;
+  border: 1px solid #dc2626;
+  box-shadow: 0 0 4px rgba(239, 68, 68, 0.5);
+}
+.disc-card-pair {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: -2px;
+  margin-right: 2px;
+}
+.disc-card-pair .disc-card--red {
+  margin-left: -3px;
+  transform: rotate(8deg);
+}
+.disc-foul-badge {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #94a3b8;
+  vertical-align: 0;
+  margin-right: 2px;
+}
+.disc-event-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin: 5px 0;
+  line-height: 1.35;
+}
+.disc-actor--protagonist {
+  font-weight: 700;
+  color: var(--lime);
+}
+.disc-you-badge {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.3px;
+  text-transform: uppercase;
+  background: rgba(215, 255, 96, 0.2);
+  color: var(--lime);
+  border: 1px solid rgba(215, 255, 96, 0.4);
+}
+.disc-actor--teammate {
+  font-weight: 700;
+  color: var(--text, #eef5f0);
+}
+.disc-actor--opponent {
+  font-weight: 400;
+  color: var(--muted, #a8bdc6);
 }
 
 .score-center {
@@ -2153,6 +2284,10 @@ body.post-match-decision .season-recap {
     text-align: center;
     width: 100%;
     min-width: 0;
+  }
+  .in-match .team-home .team-meta-flags,
+  .in-match .team-away .team-meta-flags {
+    justify-content: center;
   }
   .in-match .compact-score .score-team .club-badge,
   .in-match .compact-score .badge-pending {

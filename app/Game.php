@@ -511,33 +511,22 @@ final class Game {
                     $g['states']['confianca']=self::clamp($g['states']['confianca']+$excBonus);
                 }
             }
-            // Simulação e agressão podem gerar falta/cartão; nunca dão gol automático.
-            if($sid===7 && $choice===3 && !$roll['success'] && ($roll['class']==='falha_grave' || random_int(1,100)<=25)) {
-                $foulRes = MatchDiscipline::recordFoul($g, $m, 'simulation');
-                if ($foulRes['text'] !== '') $text .= ' ' . $foulRes['text'];
-            }
         }
         if($m[$own]>$auditScore)GoalAudit::score($m,$own,$g['club'],($g['feedback']['highlight']??'')==='goal',['shot_kind'=>$g['feedback']['probability_trace']['kind']??null,'valid_sequence_actions'=>$auditActions]);
-        if($sid===8 && in_array($choice,[0,2],true)) {
-            if(random_int(1,100)<=65) {
-                $foulRes = MatchDiscipline::recordFoul($g, $m, 'dissent');
-                if ($foulRes['text'] !== '') $text .= ' ' . $foulRes['text'];
-            } else {
-                $st['fouls'] = ($st['fouls'] ?? 0) + 1;
-            }
+        $discRes = MatchDiscipline::evaluateDecision($g, $m, [
+            'sid' => $sid,
+            'choice' => $choice,
+            'option' => $o,
+            'type' => $type,
+            'on_ball' => $onBall,
+            'roll' => $roll,
+            'version' => (int)($g['version'] ?? 0),
+        ]);
+        if (!empty($discRes['late_tackle_note'])) {
+            $text .= ' Você chega atrasado e comete falta.';
         }
-        if(!$roll['success'] && $roll['class']==='falha_grave' && $onBall && $type==='desarme') {
-            $text.=' Você chega atrasado e comete falta.';
-            if(random_int(1,100)<=30){
-                $foulRes = MatchDiscipline::recordFoul($g, $m, 'late_tackle');
-                if ($foulRes['text'] !== '') $text .= ' ' . $foulRes['text'];
-            } else {
-                $st['fouls'] = ($st['fouls'] ?? 0) + 1;
-            }
-        }
-        if(!empty($o['card_risk']) && random_int(1,100)<=min(50,$o['card_risk']+intdiv($g['states']['risco_cartao'],5))){
-            $foulRes = MatchDiscipline::recordFoul($g, $m, 'argument');
-            if ($foulRes['text'] !== '') $text .= ' ' . $foulRes['text'];
+        if (($discRes['card'] ?? null) !== null && ($discRes['text'] ?? '') !== '') {
+            $text .= ' ' . $discRes['text'];
         }
         if(isset($g['feedback']['highlight'])){
             $before=$g['states']['confianca'];
@@ -659,6 +648,7 @@ final class Game {
                 }
             }
 
+            MatchDiscipline::simulateSegmentCollectiveDiscipline($g, $m, (int)$m['minute'], $next);
             TeamStrength::snapshot($m,$g);$means=TeamStrength::expectations($m['home_overall'],$m['away_overall']);
             if(($m['balance_version']??0)<2){$difference=max(-60,min(60,$m['home_overall']-$m['away_overall']));$means=[max(.25,min(3.5,1.35*exp($difference/55))),max(.25,min(3.5,1.10*exp(-$difference/55)))];}
             foreach(['hg','ag'] as $index=>$side) {
@@ -769,17 +759,9 @@ final class Game {
             MatchDiscipline::processMatchEnd($g, $m);
             $m['match_end_processed'] = true;
             unset($m,$s);
-            if(!empty($g['official'])) {
-                $ownIndex=self::currentIndex($g);$played=&$g['matches'][$ownIndex];
-                foreach(['home','away'] as $side) {$played[$side.'_yellow']=random_int(0,4);$played[$side.'_red']=0;}
-                $side=$played['home']===$g['club']?'home':'away';
-                $stPlayed=$played['stats']??[];
-                $playerYellows=array_key_exists('yellow_cards',$stPlayed)?(int)$stPlayed['yellow_cards']:(int)($stPlayed['cards']??0);
-                $playerRed=MatchParticipation::isSentOff($played)?1:0;
-                $played[$side.'_yellow']+=$playerYellows;
-                $played[$side.'_red']+=$playerRed;
-                unset($played);
-            }
+            $ownIndex=self::currentIndex($g);$played=&$g['matches'][$ownIndex];
+            MatchDiscipline::finalizeOfficialCounters($g, $played);
+            unset($played);
             foreach($g['matches'] as &$other) if($other['round']===$g['round'] && $other['status']!=='finalizada') Competition::simulate($other,$g); unset($other);
             $g['stage']='fim_semana';
         }

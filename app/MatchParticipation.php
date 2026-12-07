@@ -1190,13 +1190,10 @@ final class MatchParticipation {
             || (int)($st['yellow_cards'] ?? 0) >= 2
             || (!array_key_exists('red_cards', $st) && (int)($st['cards'] ?? 0) >= 2);
 
-        $hasStructuredExpulsion = $state === self::STATE_SENT_OFF
-            || $exitReason === 'sent_off'
-            || !empty($m['red_card_minute'])
-            || (int)($st['red_cards'] ?? 0) > 0
-            || $hasDirectRedStruct
-            || $hasSecondYellowStruct
-            || (int)($st['cards_red'] ?? 0) > 0;
+        $offFieldExp = (isset($m['off_field_expulsion']) && is_array($m['off_field_expulsion']) && ($m['expulsion_on_field'] ?? null) === false)
+            ? $m['off_field_expulsion']
+            : null;
+        $isBenchExpulsion = (($m['expulsion_on_field'] ?? null) === false && empty($m['entered_on_field']));
 
         $structuredSubKind = in_array($exitReason, ['injury', 'fatigue', 'tactical'], true) ? $exitReason : null;
         $hasStructuredSub = $state === self::STATE_SUBSTITUTED_OUT
@@ -1205,9 +1202,20 @@ final class MatchParticipation {
             || !empty($m['sub_out_recorded'])
             || $lineup === 'substituído';
 
+        $hasStructuredExpulsion = $state === self::STATE_SENT_OFF
+            || $exitReason === 'sent_off'
+            || !empty($m['red_card_minute'])
+            || (int)($st['red_cards'] ?? 0) > 0
+            || $hasDirectRedStruct
+            || $hasSecondYellowStruct
+            || (int)($st['cards_red'] ?? 0) > 0;
+
+        // Sanção disciplinar fora de campo após substituição legítima não constitui conflito causal de saída de campo
+        $hasFieldExpulsion = ($offFieldExp !== null && $hasStructuredSub) ? false : $hasStructuredExpulsion;
+
         $logExit = self::extractLogExitEvent($m);
 
-        if (!$hasStructuredExpulsion && !$hasStructuredSub && !$logExit['found']) {
+        if (!$hasFieldExpulsion && !$hasStructuredSub && !$logExit['found']) {
             return [
                 'status' => 'none',
                 'cause_conflict' => false,
@@ -1219,18 +1227,19 @@ final class MatchParticipation {
                 'pending_future' => $logExit['pending_future'],
                 'has_structured_expulsion' => false,
                 'structured_subtype' => null,
+                'off_field_expulsion' => $offFieldExp,
             ];
         }
 
         $causeConflict = $logExit['cause_conflict']
-            || ($hasStructuredExpulsion && $hasStructuredSub)
-            || ($hasStructuredExpulsion && $logExit['found'] && $logExit['kind'] !== 'sent_off')
-            || ($hasStructuredSub && $logExit['found'] && $logExit['kind'] === 'sent_off')
-            || ($structuredSubKind !== null && $logExit['found'] && $logExit['kind'] !== null && $logExit['kind'] !== $structuredSubKind);
+            || ($hasFieldExpulsion && $hasStructuredSub)
+            || ($hasFieldExpulsion && $logExit['found'] && $logExit['kind'] !== 'sent_off')
+            || ($hasStructuredSub && $logExit['found'] && $logExit['kind'] === 'sent_off' && $offFieldExp === null)
+            || ($structuredSubKind !== null && $logExit['found'] && $logExit['kind'] !== null && $logExit['kind'] !== $structuredSubKind && $offFieldExp === null);
 
         $kind = null;
         if (!$causeConflict) {
-            if ($hasStructuredExpulsion || $logExit['kind'] === 'sent_off') {
+            if ($hasFieldExpulsion || ($logExit['kind'] === 'sent_off' && $offFieldExp === null)) {
                 $kind = 'sent_off';
             } elseif ($structuredSubKind !== null) {
                 $kind = $structuredSubKind;
@@ -1286,11 +1295,11 @@ final class MatchParticipation {
                         $timeConflict = true;
                     } else {
                         $redMin = (int)$m['red_card_minute'];
-                        if ($redMin <= 0 || $redMin > self::MAX_VALID_MINUTE || ($entry !== null && $redMin < $entry)) {
+                        if ($redMin <= 0 || $redMin > self::MAX_VALID_MINUTE || (!$isBenchExpulsion && $entry !== null && $redMin < $entry)) {
                             $timeConflict = true;
                         } elseif ($redMin > 90 && ($matchMinute === null || $matchMinute < $redMin)) {
                             $timeConflict = true;
-                        } elseif ($exit !== null && $exit > 0 && $exit < 90 && $exit !== $redMin) {
+                        } elseif (!$isBenchExpulsion && $exit !== null && $exit > 0 && $exit < 90 && $exit !== $redMin) {
                             $timeConflict = true;
                         } else {
                             $structuredExit = $redMin;
@@ -1356,6 +1365,7 @@ final class MatchParticipation {
             'pending_future' => $logExit['pending_future'],
             'has_structured_expulsion' => $hasStructuredExpulsion,
             'structured_subtype' => $structuredSubtype,
+            'off_field_expulsion' => $offFieldExp,
         ];
     }
 
@@ -1365,7 +1375,13 @@ final class MatchParticipation {
      */
     public static function isSentOff(array $m): bool {
         $resolved = self::resolveExit($m);
-        return !$resolved['cause_conflict'] && $resolved['kind'] === 'sent_off';
+        if ($resolved['cause_conflict']) {
+            return false;
+        }
+        if ($resolved['kind'] === 'sent_off') {
+            return true;
+        }
+        return !empty($resolved['off_field_expulsion']);
     }
 
     /**
@@ -1394,20 +1410,60 @@ final class MatchParticipation {
     }
 
     /**
+     * Determina, por evidências canônicas de participação, se o atleta estava efetivamente em campo.
+     * STATE_STARTING isoladamente não é considerado prova suficiente quando não há evidência de entrada em campo.
+     */
+    public static function isEffectivelyOnField(array $m): bool {
+        $state = $m['participation_state'] ?? null;
+        if ($state === self::STATE_ON_FIELD) {
+            return true;
+        }
+        if ($state === self::STATE_STARTING) {
+            if (!empty($m['entered_on_field'])) {
+                return true;
+            }
+            $minute = (int)($m['minute'] ?? 0);
+            $entry = (int)($m['entry'] ?? 0);
+            $status = (string)($m['status'] ?? '');
+            return ($status === 'em_andamento' || $status === 'intervalo') && $minute > 0 && $entry <= $minute;
+        }
+        if (in_array($state, [self::STATE_ON_BENCH, self::STATE_SUBSTITUTED_OUT, self::STATE_NOT_SELECTED, self::STATE_SUSPENDED, self::STATE_FULL_TIME], true)) {
+            return false;
+        }
+        // Fallback conservador para saves legados sem participation_state
+        $lineup = (string)($m['lineup'] ?? '');
+        if ($lineup === 'titular') {
+            $minute = (int)($m['minute'] ?? 0);
+            $entry = (int)($m['entry'] ?? 0);
+            return !empty($m['entered_on_field']) || ($minute > 0 && $entry <= $minute);
+        }
+        if ($lineup === 'reserva') {
+            return !empty($m['entered_on_field']) && (int)($m['minute'] ?? 0) >= (int)($m['entry'] ?? 90);
+        }
+        return false;
+    }
+
+    /**
      * Registra imediatamente uma saída de campo (expulsão, lesão, desgaste ou tática)
      * de forma estritamente idempotente, preservando a primeira saída/expulsão confirmada
      * (inclusive red_card_minute = 0 explicitamente persistido, sem inferir a partir de exit).
+     * Distingue expulsão em campo (reduz equipe) de expulsão no banco ou após substituição (não reduz equipe).
      */
     public static function recordExit(array &$m, array &$g, int $minute, string $reason): void {
         $state = $m['participation_state'] ?? null;
         $hasRedMinuteKey = array_key_exists('red_card_minute', $m) && $m['red_card_minute'] !== null;
         $hasPositiveRedMinute = $hasRedMinuteKey && is_numeric($m['red_card_minute']) && (int)$m['red_card_minute'] > 0;
 
-        // Expulsão já registrada é imutável: preserva minuto (inclusive 0), motivo e estado originais
+        // Expulsão já registrada é imutável: preserva minuto (inclusive 0), motivo, estado e condição em campo originais
         if ($state === self::STATE_SENT_OFF || ($m['exit_reason'] ?? '') === 'sent_off' || $hasPositiveRedMinute) {
             $m['participation_state'] = self::STATE_SENT_OFF;
             $m['exit_reason'] = 'sent_off';
-            $m['team_reduced'] = true;
+            if (array_key_exists('expulsion_on_field', $m)) {
+                $m['team_reduced'] = (bool)$m['expulsion_on_field'];
+            } elseif (!array_key_exists('team_reduced', $m)) {
+                // Preserva compatibilidade com saves legados de expulsão em campo sem expulsion_on_field explícito
+                $m['team_reduced'] = true;
+            }
             return;
         }
 
@@ -1419,10 +1475,24 @@ final class MatchParticipation {
         }
 
         if ($reason === 'sent_off') {
-            $m['exit'] = $minute;
-            $m['participation_state'] = self::STATE_SENT_OFF;
-            $m['exit_reason'] = 'sent_off';
-            $m['team_reduced'] = true;
+            $onField = self::isEffectivelyOnField($m);
+            if ($onField) {
+                $m['exit'] = $minute;
+                $m['entered_on_field'] = true;
+                $m['participation_state'] = self::STATE_SENT_OFF;
+                $m['exit_reason'] = 'sent_off';
+                $m['expulsion_on_field'] = true;
+                $m['team_reduced'] = true;
+            } else {
+                // Expulsão no banco (ou antes da entrada efetiva em campo): impede entrada posterior sem criar minutos nem reduzir equipe
+                $m['entry'] = 90;
+                $m['exit'] = 90;
+                $m['entered_on_field'] = false;
+                $m['participation_state'] = self::STATE_SENT_OFF;
+                $m['exit_reason'] = 'sent_off';
+                $m['expulsion_on_field'] = false;
+                $m['team_reduced'] = false;
+            }
             if (!$hasRedMinuteKey) {
                 $m['red_card_minute'] = $minute;
             }

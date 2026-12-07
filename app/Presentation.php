@@ -406,11 +406,19 @@ final class Presentation {
         echo '</div>';
         echo '</div>';
 
+        $homeRedHtml = self::teamRedCardsHtml($m, 'home', (string)($g['club'] ?? ''));
+        $awayRedHtml = self::teamRedCardsHtml($m, 'away', (string)($g['club'] ?? ''));
+
         echo '<div class="score-row">';
         echo '<div class="score-team team-home'.($isHomeUser ? ' team-user' : '').'">';
         echo '<div class="team-meta">';
         echo '<span class="team-name" title="'.e(ClubBadge::name($m['home'])).'">'.e(ClubBadge::name($m['home'])).'</span>';
-        if ($isHomeUser) echo '<span class="team-user-pill">Seu clube</span>';
+        if ($isHomeUser || $homeRedHtml !== '') {
+            echo '<div class="team-meta-flags">';
+            if ($homeRedHtml !== '') echo $homeRedHtml;
+            if ($isHomeUser) echo '<span class="team-user-pill">Seu clube</span>';
+            echo '</div>';
+        }
         echo '</div>';
         echo '<div class="team-badge-wrap">';
         ClubBadge::render($m['home']);
@@ -427,7 +435,12 @@ final class Presentation {
         echo '</div>';
         echo '<div class="team-meta">';
         echo '<span class="team-name" title="'.e(ClubBadge::name($m['away'])).'">'.e(ClubBadge::name($m['away'])).'</span>';
-        if ($isAwayUser) echo '<span class="team-user-pill">Seu clube</span>';
+        if ($isAwayUser || $awayRedHtml !== '') {
+            echo '<div class="team-meta-flags">';
+            if ($isAwayUser) echo '<span class="team-user-pill">Seu clube</span>';
+            if ($awayRedHtml !== '') echo $awayRedHtml;
+            echo '</div>';
+        }
         echo '</div>';
         echo '</div>';
         echo '</div>';
@@ -454,10 +467,243 @@ final class Presentation {
         echo '<div class="player-stats-counts">';
         echo '<span>⚽ <b data-stat="goals">'.e($m['stats']['goals'] ?? 0).'</b> seus gols</span>';
         echo '<span>↗ <b data-stat="assists">'.e($m['stats']['assists'] ?? 0).'</b> assistências</span>';
+        $liveY = (int)($m['stats']['yellow_cards'] ?? 0);
+        $liveR = (int)($m['stats']['red_cards'] ?? 0);
+        $liveF = (int)($m['stats']['fouls'] ?? 0);
+        if ($liveF > 0) echo '<span><span class="disc-foul-badge" aria-hidden="true"></span> <b data-stat="fouls">'.e($liveF).'</b> '.($liveF === 1 ? 'falta' : 'faltas').'</span>';
+        if ($liveY > 0) echo '<span>'.self::cardBadgeHtml('yellow').' <b data-stat="yellow_cards">'.e($liveY).'</b></span>';
+        if ($liveR > 0) echo '<span>'.self::cardBadgeHtml('direct_red').' <b data-stat="red_cards">'.e($liveR).'</b></span>';
         echo '</div>';
         echo '</div>';
         echo '</article>';
     }
+    public static function teamRedCardsHtml(array $m, string $side, string $club = ''): string {
+        $side = ($side === 'away') ? 'away' : 'home';
+        $totalRed = (int)($m[$side . '_red'] ?? 0);
+        $ownSide = (($m['home'] ?? '') === $club && $club !== '') ? 'home' : ((($m['away'] ?? '') === $club && $club !== '') ? 'away' : '');
+        if ($totalRed === 0 && $ownSide === $side && class_exists('MatchParticipation') && MatchParticipation::isSentOff($m)) {
+            $totalRed = 1;
+        }
+        if ($totalRed <= 0) {
+            return '';
+        }
+
+        // B06: distinguir expulsão em campo comprovada, fora de campo comprovada e contexto histórico desconhecido
+        $onFieldReds = 0;
+        $offFieldReds = 0;
+        $hasStructuredEvents = isset($m['disciplinary_events']) && is_array($m['disciplinary_events']);
+        if ($hasStructuredEvents) {
+            foreach ($m['disciplinary_events'] as $ev) {
+                if (!is_array($ev) || ($ev['side'] ?? '') !== $side) {
+                    continue;
+                }
+                if (!in_array($ev['card'] ?? null, ['second_yellow', 'direct_red'], true)) {
+                    continue;
+                }
+                if (array_key_exists('on_field', $ev)) {
+                    if (!empty($ev['on_field'])) $onFieldReds++;
+                    else $offFieldReds++;
+                }
+            }
+        } elseif ($ownSide === $side) {
+            if (array_key_exists('expulsion_on_field', $m)) {
+                if (!empty($m['expulsion_on_field'])) $onFieldReds = min($totalRed, 1);
+                else $offFieldReds = min($totalRed, 1);
+            } elseif (!empty($m['team_reduced']) && array_key_exists('red_card_minute', $m)) {
+                $onFieldReds = min($totalRed, 1);
+            }
+        }
+        $onFieldReds = min($totalRed, $onFieldReds);
+        $offFieldReds = min(max(0, $totalRed - $onFieldReds), $offFieldReds);
+        $unknownReds = max(0, $totalRed - $onFieldReds - $offFieldReds);
+
+        $plural = $totalRed === 1 ? 'expulsão' : 'expulsões';
+        if ($unknownReds > 0 && $onFieldReds === 0 && $offFieldReds === 0) {
+            $label = "{$totalRed} {$plural}";
+        } elseif ($offFieldReds === 0 && $unknownReds === 0) {
+            $label = "{$totalRed} {$plural} em campo";
+        } elseif ($onFieldReds === 0 && $unknownReds === 0) {
+            $label = "{$totalRed} {$plural} fora de campo (equipe sem inferioridade numérica)";
+        } else {
+            $parts = [];
+            if ($onFieldReds > 0) $parts[] = "{$onFieldReds} em campo";
+            if ($offFieldReds > 0) $parts[] = "{$offFieldReds} fora de campo";
+            if ($unknownReds > 0) $parts[] = "{$unknownReds} sem contexto detalhado";
+            $label = "{$totalRed} {$plural} (" . implode(', ', $parts) . ')';
+        }
+
+        $pips = '';
+        if ($totalRed <= 3) {
+            for ($i = 0; $i < $onFieldReds; $i++) {
+                $pips .= '<span class="red-card-pip red-card-pip--field" aria-hidden="true"></span>';
+            }
+            for ($i = 0; $i < $offFieldReds; $i++) {
+                $pips .= '<span class="red-card-pip red-card-pip--bench" aria-hidden="true"></span>';
+            }
+            for ($i = 0; $i < $unknownReds; $i++) {
+                $pips .= '<span class="red-card-pip red-card-pip--unknown" aria-hidden="true"></span>';
+            }
+        } else {
+            $pipClass = $onFieldReds > 0 ? 'red-card-pip--field' : ($offFieldReds > 0 ? 'red-card-pip--bench' : 'red-card-pip--unknown');
+            $pips .= '<span class="red-card-pip ' . $pipClass . '" aria-hidden="true"></span>';
+            $pips .= '<span class="red-card-count" aria-hidden="true">×' . e($totalRed) . '</span>';
+        }
+
+        return '<span class="team-red-cards" role="img" aria-label="' . e($label) . '" title="' . e($label) . '" data-side="' . e($side) . '" data-red-total="' . e($totalRed) . '" data-red-field="' . e($onFieldReds) . '" data-red-off="' . e($offFieldReds) . '" data-red-unknown="' . e($unknownReds) . '">' . $pips . '</span>';
+    }
+
+    /**
+     * Renderiza o ícone CSS do cartão disciplinar (C03), diferenciando amarelo, segundo amarelo e vermelho direto.
+     */
+    public static function cardBadgeHtml(?string $card): string {
+        if ($card === 'yellow') {
+            return '<span class="disc-card disc-card--yellow" role="img" aria-label="Cartão amarelo" title="Cartão amarelo"></span>';
+        }
+        if ($card === 'second_yellow') {
+            return '<span class="disc-card-pair" role="img" aria-label="Segundo cartão amarelo (expulsão)" title="Segundo cartão amarelo (expulsão)"><span class="disc-card disc-card--yellow" aria-hidden="true"></span><span class="disc-card disc-card--red" aria-hidden="true"></span></span>';
+        }
+        if ($card === 'direct_red') {
+            return '<span class="disc-card disc-card--red" role="img" aria-label="Cartão vermelho direto" title="Cartão vermelho direto"></span>';
+        }
+        return '<span class="disc-foul-badge" role="img" aria-label="Falta cometida" title="Falta cometida"></span>';
+    }
+
+    /**
+     * Renderiza HTML padronizado de um evento disciplinar aplicando a hierarquia visual C02/C03
+     * (protagonista em negrito + badge Você; companheiro nome e equipe em negrito; adversário em texto normal).
+     *
+     * @param array<string,mixed> $it
+     */
+    public static function renderDisciplinaryEventHtml(array $it): string {
+        $badge = self::cardBadgeHtml($it['card'] ?? null);
+        $label = (string)($it['label'] ?? 'Falta cometida');
+        $suffix = !empty($it['off_field']) ? ' (fora de campo)' : '';
+        $actor = (string)($it['actor'] ?? 'opponent');
+        $actorLabel = (string)($it['actor_label'] ?? '');
+        $team = (string)($it['team'] ?? '');
+
+        if ($actor === 'protagonist') {
+            $actorHtml = '<strong class="disc-actor--protagonist">' . e($actorLabel) . '</strong> <span class="disc-you-badge">Você</span> · <strong>' . e($team) . '</strong>';
+        } elseif ($actor === 'teammate') {
+            $actorHtml = '<strong class="disc-actor--teammate">' . e($actorLabel) . '</strong> · <strong>' . e($team) . '</strong>';
+        } else {
+            $actorHtml = '<span class="disc-actor--opponent">' . e($actorLabel) . ' · ' . e($team) . '</span>';
+        }
+
+        return $badge . ' <span>' . e($label . $suffix) . '</span> — ' . $actorHtml;
+    }
+
+    /**
+     * Formata os eventos disciplinares reais registrados na partida (sem inventar ocorrências ou identidades).
+     *
+     * @return list<array{minute:int,actor:string,card:?string,label:string,team:string,actor_label:string,athlete_id:?string,off_field:bool,text:string}>
+     */
+    public static function formatDisciplinaryEvents(array $g, array $m): array {
+        $events = is_array($m['disciplinary_events'] ?? null) ? $m['disciplinary_events'] : [];
+        if ($events === []) {
+            return [];
+        }
+        $homeName = ClubBadge::name((string)($m['home'] ?? 'Mandante'));
+        $awayName = ClubBadge::name((string)($m['away'] ?? 'Visitante'));
+        $protagName = trim((string)($g['name'] ?? ''));
+        $seen = [];
+        $items = [];
+        foreach ($events as $idx => $ev) {
+            if (!is_array($ev)) {
+                continue;
+            }
+            $card = isset($ev['card']) && is_string($ev['card']) ? $ev['card'] : null;
+            $isFoul = !empty($ev['is_foul']);
+            if ($card === null && !$isFoul) {
+                continue;
+            }
+            $dedupKey = (string)($ev['id'] ?? ($ev['occurrence_key'] ?? 'idx:' . $idx));
+            if (isset($seen[$dedupKey])) {
+                continue;
+            }
+            $seen[$dedupKey] = true;
+
+            $minute = max(0, (int)($ev['minute'] ?? 0));
+            $side = (($ev['side'] ?? 'home') === 'away') ? 'away' : 'home';
+            $team = ($side === 'away') ? $awayName : $homeName;
+            $actor = (string)($ev['actor'] ?? '');
+            $persistedName = trim((string)($ev['athlete_name'] ?? ''));
+            $persistedId = isset($ev['athlete_id']) && is_string($ev['athlete_id']) && $ev['athlete_id'] !== '' ? $ev['athlete_id'] : null;
+            if ($actor === 'protagonist') {
+                $actorLabel = ($protagName !== '') ? $protagName : 'Você';
+            } elseif ($persistedName !== '') {
+                $actorLabel = $persistedName;
+            } elseif ($actor === 'teammate') {
+                $actorLabel = 'Companheiro';
+            } elseif ($actor === 'opponent') {
+                $actorLabel = 'Adversário';
+            } else {
+                $actorLabel = 'Atleta';
+            }
+
+            $offField = ($card !== null && array_key_exists('on_field', $ev) && empty($ev['on_field']));
+            if ($card === 'yellow') {
+                $label = 'Cartão amarelo';
+            } elseif ($card === 'second_yellow') {
+                $label = 'Expulsão (2º amarelo)';
+            } elseif ($card === 'direct_red') {
+                $label = 'Cartão vermelho direto';
+            } else {
+                $label = 'Falta cometida';
+            }
+            $suffix = $offField ? ' (fora de campo)' : '';
+            $text = "{$label}{$suffix} — {$actorLabel} ({$team})";
+
+            $items[] = [
+                'minute' => $minute,
+                'order' => $idx,
+                'actor' => $actor !== '' ? $actor : 'opponent',
+                'card' => $card,
+                'label' => $label,
+                'team' => $team,
+                'actor_label' => $actorLabel,
+                'athlete_id' => $persistedId,
+                'off_field' => $offField,
+                'text' => $text,
+            ];
+        }
+
+        usort($items, static fn(array $a, array $b): int => ($a['minute'] <=> $b['minute']) ?: ($a['order'] <=> $b['order']));
+        return array_map(static function (array $item): array {
+            unset($item['order']);
+            return $item;
+        }, $items);
+    }
+
+    /**
+     * Exibe os eventos disciplinares efetivamente ocorridos durante a partida ou no resumo final,
+     * aproveitando o componente visual existente (.match-radio / .panel) com cartões CSS (C02/C03).
+     */
+    public static function matchDisciplineFeed(array $g, array $m, bool $open = true): void {
+        $items = self::formatDisciplinaryEvents($g, $m);
+        $totYellow = (int)($m['home_yellow'] ?? 0) + (int)($m['away_yellow'] ?? 0);
+        $totRed = (int)($m['home_red'] ?? 0) + (int)($m['away_red'] ?? 0);
+        if ($items === [] && $totYellow === 0 && $totRed === 0) {
+            return;
+        }
+        $summaryParts = [];
+        if ($totYellow > 0) $summaryParts[] = $totYellow . ' ' . ($totYellow === 1 ? 'amarelo' : 'amarelos');
+        if ($totRed > 0) $summaryParts[] = $totRed . ' ' . ($totRed === 1 ? 'vermelho' : 'vermelhos');
+        if ($summaryParts === []) $summaryParts[] = count($items) . ' ' . (count($items) === 1 ? 'falta' : 'faltas');
+        $summaryLabel = 'Disciplina da partida · ' . implode(' · ', $summaryParts);
+
+        echo '<details class="panel match-radio match-discipline-feed" data-discipline-feed="true"'.($open ? ' open' : '').'>';
+        echo '<summary>'.e($summaryLabel).'</summary>';
+        if ($items !== []) {
+            foreach ($items as $it) {
+                echo '<p class="disc-event-line" data-discipline-event="'.e($it['card'] ?? 'foul').'" data-discipline-actor="'.e($it['actor']).'"><b>'.e($it['minute']).'′</b> '.self::renderDisciplinaryEventHtml($it).'</p>';
+            }
+        } else {
+            echo '<p class="subtle">Totais registrados na partida: '.e(implode(' · ', $summaryParts)).'.</p>';
+        }
+        echo '</details>';
+    }
+
     public static function radio(array $m): void {
         if($m['status']!=='finalizada') return;
         echo '<details class="panel match-radio"><summary>Rádio do jogo · resumo dos lances</summary>';

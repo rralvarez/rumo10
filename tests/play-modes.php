@@ -17,8 +17,16 @@ foreach(Rules::POSITIONS as $position)foreach(array_keys(PlayMode::PLANS) as $pl
     // v0.4: five temporal windows, each with at most two constructive actions
     // and a conclusion; plus training, pre-match and weekend decisions.
     modeCheck($clearChances<=5 && $g['pace_report']['decisions']>=3 && $g['pace_report']['decisions']<=18,'Janelas temporais da v0.4 limitam as decisões');
-    $windows=[];foreach($g['pace_report']['attempts'] as $attempt)if($attempt['stage']==='partida'){$window=$attempt['competition'].'|'.$attempt['round'].'|'.$attempt['minute'];$windows[$window]=($windows[$window]??0)+1;}
-    foreach($windows as $count)modeCheck($count<=3,'No máximo três ações por posse/janela');
+    $windows=[];$penaltyWindows=[];
+    foreach($g['pace_report']['attempts'] as $attempt)if($attempt['stage']==='partida'){
+        $window=$attempt['competition'].'|'.$attempt['round'].'|'.$attempt['minute'];
+        $sid=(int)($attempt['situation']??0);
+        if(in_array($sid,[MatchPenalty::SITUATION_REQUEST,MatchPenalty::SITUATION_KICK],true))$penaltyWindows[$window][]=$sid;
+        else $windows[$window]=($windows[$window]??0)+1;
+    }
+    foreach($windows as $count)modeCheck($count<=3,'No máximo três ações de jogo aberto por posse/janela');
+    $validPenaltySequences=[[MatchPenalty::SITUATION_REQUEST],[MatchPenalty::SITUATION_KICK],[MatchPenalty::SITUATION_REQUEST,MatchPenalty::SITUATION_KICK]];
+    foreach($penaltyWindows as $seq)modeCheck(in_array($seq,$validPenaltySequences,true),'Sequência penal válida e sem duplicação por janela');
     $played=$g['matches'];$skills=$g['skills'];
     modeCheck(rejects(fn()=>Game::command($g,'mode',['mode'=>'normal'])),'Rápido não pode virar normal');
     modeCheck($g['matches']===$played && $g['skills']===$skills,'Recusa conserva campanha');

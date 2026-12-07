@@ -36,19 +36,87 @@ final class MatchBalance {
   $mean=$m['expected_goals'][$side];$own=$m['home']===$club?'hg':'ag';$span=$to-$from;
   if(($m['balance_version']??0)===2){if($side===$own){$active=max(0,min($to,$m['exit'])-max($from,$m['entry']));$span-=$active*$m['player_attack_share'];}return $mean*max(0,$span)/90;}
   $expected=$mean*max(0,$span)/90;
-  // Inferioridade numérica após expulsão do protagonista (partição temporal exata)
-  if(!empty($m['team_reduced'])) {
-   $redMinute = (int)($m['red_card_minute'] ?? 0);
-   if ($from >= $redMinute) {
-    if($side===$own) { $expected *= 0.75; } else { $expected *= 1.20; }
-   } elseif ($to > $redMinute) {
-    $spanNormal = max(0, $redMinute - $from);
-    $spanReduced = max(0, $to - $redMinute);
-    $expNormal = $mean * $spanNormal / 90;
-    $expReduced = $mean * $spanReduced / 90;
-    if($side===$own) { $expReduced *= 0.75; } else { $expReduced *= 1.20; }
-    $expected = $expNormal + $expReduced;
+  // Inferioridade/superioridade numérica e orçamento ofensivo estritamente temporais (F05-AUD-07-01)
+  if($span>0 && class_exists('MatchDiscipline')) {
+   $reds = MatchDiscipline::onFieldRedMinutes($m, $club);
+   $sideKey = ($side === 'hg') ? 'home' : 'away';
+   $oppKey = ($sideKey === 'home') ? 'away' : 'home';
+   $ownReds = $reds[$sideKey];
+   $oppReds = $reds[$oppKey];
+
+   // Calcula minutos de superioridade já transcorridos estritamente antes de $from (em [0, $from])
+   $supMinsSoFar = 0;
+   if ($side === $own && $from > 0 && $oppReds !== []) {
+    $preCuts = [0, $from];
+    foreach (array_merge($ownReds, $oppReds) as $rm) {
+     if ($rm > 0 && $rm < $from) $preCuts[] = $rm;
+    }
+    $preCuts = array_values(array_unique($preCuts));
+    sort($preCuts);
+    for ($k = 0; $k < count($preCuts) - 1; $k++) {
+     $a = $preCuts[$k];
+     $b = $preCuts[$k + 1];
+     $cOwnPre = 0; foreach ($ownReds as $rm) { if ($rm <= $a) $cOwnPre++; }
+     $cOppPre = 0; foreach ($oppReds as $rm) { if ($rm <= $a) $cOppPre++; }
+     if ($cOppPre > $cOwnPre) {
+      $supMinsSoFar += max(0, $b - $a);
+     }
+    }
    }
+
+   $cuts = [$from, $to];
+   foreach (array_merge($ownReds, $oppReds) as $rm) {
+    if ($rm > $from && $rm < $to) {
+     $cuts[] = $rm;
+    }
+   }
+   $cuts = array_values(array_unique($cuts));
+   sort($cuts);
+
+   $totalOut = 0.0;
+   $pending = ($side === $own) ? (float)($m['pending_personal_expectation'] ?? 0.0) : 0.0;
+   $bgSpent = ($side === $own) ? (float)($m['background_expected_spent'] ?? 0.0) : 0.0;
+   $persSpent = ($side === $own) ? (float)($m['personal_expected_spent'] ?? 0.0) : 0.0;
+
+   for ($k = 0; $k < count($cuts) - 1; $k++) {
+    $a = $cuts[$k];
+    $b = $cuts[$k + 1];
+    $dt = max(0, $b - $a);
+    if ($dt === 0) {
+     continue;
+    }
+    $cOwn = 0;
+    foreach ($ownReds as $rm) { if ($rm <= $a) $cOwn++; }
+    $cOpp = 0;
+    foreach ($oppReds as $rm) { if ($rm <= $a) $cOpp++; }
+    $net = $cOwn - $cOpp;
+    // Coeficientes homologados preservados (0.75 / 1.20)
+    $mult = match (true) {
+     $net >= 1 => 0.75,
+     $net <= -1 => 1.20,
+     default => 1.0,
+    };
+    $subExp = ($mean * $dt / 90.0) * $mult;
+    if ($side === $own) {
+     if ($net <= -1) {
+      $supMinsSoFar += $dt;
+     }
+     $discount = min($subExp, $pending);
+     $subExp -= $discount;
+     $pending -= $discount;
+     // Orçamento máximo acumulado até o minuto $b: somente superioridade já ocorrida até $b amplia o teto
+     $budgetAtB = $mean + ($mean * 0.20 * ($supMinsSoFar / 90.0));
+     $available = max(0.0, $budgetAtB - $bgSpent - $persSpent);
+     $subExp = min($subExp, $available);
+     $bgSpent += $subExp;
+    }
+    $totalOut += $subExp;
+   }
+   if ($side === $own) {
+    $m['pending_personal_expectation'] = $pending;
+    $m['background_expected_spent'] = $bgSpent;
+   }
+   return max(0.0, $totalOut);
   }
   if($side===$own){$pending=$m['pending_personal_expectation']??0;$discount=min($expected,$pending);$expected-=$discount;$m['pending_personal_expectation']=$pending-$discount;
    $available=max(0,$mean-($m['background_expected_spent']??0)-($m['personal_expected_spent']??0));$expected=min($expected,$available);$m['background_expected_spent']=($m['background_expected_spent']??0)+$expected;}
