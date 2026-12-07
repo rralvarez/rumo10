@@ -181,30 +181,16 @@ try {
             echo json_encode(['error'=>'Acesso negado à carreira.'], JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE);
             exit;
         }
-        $row = $r->query('SELECT contract_version, command_uid, request_hash, versao_anterior, versao_resultante, JSON_EXTRACT(resposta_json, "$.game_state.feedback") AS feedback_json, JSON_UNQUOTE(JSON_EXTRACT(resposta_json, "$.game_state.stage")) AS game_stage, JSON_EXTRACT(resposta_json, "$.game_state.version") AS game_version, received_at_utc, persisted_at_utc FROM rumo10_f01_respostas WHERE carreira_id=? AND chave=?', [$careerId, $key])->fetch();
-        if(!$row) {
+        $respPayload = $r->findCommandResponse($careerId, $key);
+        if(!$respPayload) {
             http_response_code(404);
             header('Content-Type: application/json; charset=utf-8');
             echo json_encode(['error'=>'Resposta original não encontrada para esta chave.'], JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE);
             exit;
         }
-        // Expor estritamente os metadados de auditoria e conformidade da resposta canônica autorizados pelo contrato
+        // Expor estritamente os metadados de auditoria e conformidade da resposta canônica autorizados pelo contrato (v1 legado e v2 compacto)
         header('Content-Type: application/json; charset=utf-8');
-        echo json_encode([
-            'contract_version' => (int)$row['contract_version'],
-            'command_uid' => $row['command_uid'],
-            'request_hash' => $row['request_hash'],
-            'carreira_id' => $careerId,
-            'versao_anterior' => (int)$row['versao_anterior'],
-            'versao_resultante' => (int)$row['versao_resultante'],
-            'received_at_utc' => $row['received_at_utc'],
-            'persisted_at_utc' => $row['persisted_at_utc'],
-            'command_summary' => [
-                'feedback' => json_decode((string)($row['feedback_json'] ?? 'null'), true, 512, JSON_THROW_ON_ERROR),
-                'stage' => $row['game_stage'] === 'null' ? null : $row['game_stage'],
-                'version' => json_decode((string)($row['game_version'] ?? 'null'), true, 512, JSON_THROW_ON_ERROR),
-            ]
-        ], JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE);
+        echo json_encode($respPayload, JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE);
         exit;
     }
 

@@ -1,6 +1,13 @@
 <?php
 declare(strict_types=1);
 final class Repository {
+    /** Versão vigente do contrato de recibo/replay em rumo10_f01_respostas (R10-DB-CAP-002). */
+    public const F01_RESPONSE_CONTRACT_VERSION = 2;
+    public const F01_REPLAY_MODE_COMPACT = 'compact_receipt';
+    public const F01_REPLAY_MODE_LEGACY = 'legacy_full_snapshot';
+    /** Orçamento máximo por recibo compacto serializado (4 KiB), evitando amplificação de armazenamento. */
+    public const F01_RECEIPT_MAX_BYTES = 4096;
+
     /**
      * Gancho exclusivo para testes automatizados (injeção de falha transacional controlada).
      * NUNCA preenchido em tempo de execução normal/produção.
@@ -91,15 +98,37 @@ final class Repository {
         $this->db->beginTransaction(); try {
             $this->query("SET time_zone = '+00:00'");
             $this->query('SELECT id FROM rumo10_contas WHERE id=? FOR UPDATE',[$account]);
-            // Uma repetição confirmada carrega somente o estado da resposta original.
-            $cachedResp=$this->query('SELECT f.request_hash,f.resposta_json FROM rumo10_f01_respostas f JOIN rumo10_carreiras c ON c.id=f.carreira_id WHERE c.conta_id=? AND f.chave=?',[$account,$key])->fetch();
+            // Uma repetição confirmada consulta o recibo durável sem reexecutar o comando.
+            $cachedResp=$this->query('SELECT f.contract_version,f.command_uid,f.request_hash,f.versao_anterior,f.versao_resultante,f.resposta_json FROM rumo10_f01_respostas f JOIN rumo10_carreiras c ON c.id=f.carreira_id WHERE c.conta_id=? AND f.chave=?',[$account,$key])->fetch();
             if($cachedResp) {
-                if(!hash_equals($cachedResp['request_hash'],$hash)) throw new InvalidArgumentException('Token já usado para outra ação.');
-                $respEnvelope=json_decode($cachedResp['resposta_json'],true,512,JSON_THROW_ON_ERROR);
+                if(!hash_equals((string)$cachedResp['request_hash'],$hash)) throw new InvalidArgumentException('Token já usado para outra ação.');
+                $respEnvelope=json_decode((string)$cachedResp['resposta_json'],true,512,JSON_THROW_ON_ERROR);
+                $contractVer=(int)($cachedResp['contract_version'] ?? ($respEnvelope['contract_version'] ?? 1));
+                $resultVer=(int)$cachedResp['versao_resultante'];
                 unset($cachedResp);
-                $confirmed=$respEnvelope['game_state'] ?? $this->load($account,true);
-                $this->db->commit();
-                return $confirmed;
+                // Compatibilidade com respostas legadas (contract_version=1 com game_state completo preservado)
+                if($contractVer===1 && isset($respEnvelope['game_state']) && is_array($respEnvelope['game_state'])) {
+                    $confirmed=$respEnvelope['game_state'];
+                    $this->db->commit();
+                    return $confirmed;
+                }
+                // Contrato compacto (v2+): retorna o estado atual somente se ainda corresponder exatamente
+                // à versão resultante e ao state_sha256 do recibo; jamais mascara estado divergente ou mais recente.
+                $current=$this->load($account,true);
+                if($current!==null && (int)($current['version'] ?? -1)===$resultVer) {
+                    $expectedSha=isset($respEnvelope['state_sha256']) && is_string($respEnvelope['state_sha256']) ? $respEnvelope['state_sha256'] : '';
+                    if($expectedSha==='' || hash_equals($expectedSha,self::canonicalStateSha256($current))) {
+                        $this->db->commit();
+                        return $current;
+                    }
+                    throw new InvalidArgumentException(
+                        "Estado atual (v{$resultVer}) diverge do hash registrado no recibo F01. A ação não foi reexecutada; consulte /api/v1/command/response para o recibo histórico."
+                    );
+                }
+                $curVer=$current!==null ? (int)($current['version'] ?? -1) : -1;
+                throw new InvalidArgumentException(
+                    "Comando já processado em versão anterior (v{$resultVer}; estado atual v{$curVer}). A ação não foi reexecutada; consulte /api/v1/command/response para o recibo histórico."
+                );
             }
 
             $start=RequestMetrics::start();$g=$this->load($account,true);RequestMetrics::end('load',$start); if(!$g) throw new InvalidArgumentException('Crie seu personagem.');
@@ -110,8 +139,13 @@ final class Repository {
             $closing=$g['retired_summary']['closing_command']??null;
             if($closing && hash_equals($closing['key'],$key)) {if(!hash_equals($closing['hash'],$hash))throw new InvalidArgumentException('Token já usado para outra ação.');$this->db->commit();return $g;}
 
-            $old=$this->query('SELECT request_hash FROM rumo10_decisoes WHERE carreira_id=? AND chave=?',[$g['id'],$key])->fetchColumn();
-            if($old) { if(!hash_equals($old,$hash)) throw new InvalidArgumentException('Token já usado para outra ação.'); $this->db->commit(); return $g; }
+            $old=$this->query('SELECT request_hash,versao_anterior FROM rumo10_decisoes WHERE carreira_id=? AND chave=?',[$g['id'],$key])->fetch();
+            if($old) {
+                if(!hash_equals((string)$old['request_hash'],$hash)) throw new InvalidArgumentException('Token já usado para outra ação.');
+                $expectedVer=(int)$old['versao_anterior']+1;
+                if((int)($g['version'] ?? -1)===$expectedVer) { $this->db->commit(); return $g; }
+                throw new InvalidArgumentException("Comando legado já processado em versão anterior (v{$expectedVer}; estado atual v".(int)($g['version'] ?? -1).'). A ação não foi reexecutada.');
+            }
             if($version!==$g['version']) throw new InvalidArgumentException('Esta tela ficou desatualizada. Recarregue antes de escolher.');
             $before=['skills'=>$g['skills'],'states'=>$g['states'],'season'=>$g['season'],'round'=>$g['round'],'stage'=>$g['stage']];
             $careerId=$g['id'];$start=RequestMetrics::start();$next=Game::command($g,$action,$input);RequestMetrics::end('engine',$start);unset($g);
@@ -156,42 +190,45 @@ final class Repository {
             if($action==='mode')$audit['mode']=PlayMode::name($next);
             $this->query('INSERT INTO rumo10_decisoes(carreira_id,chave,comando,request_hash,versao_anterior,chance,sorteio,classe,regras,resultado_json) VALUES(?,?,?,?,?,?,?,?,?,?)',[$careerId,$key,$action,$hash,$version,$f['chance']??null,$f['roll']??null,$f['class']??null,Rules::VERSION,json_encode($audit,JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE)]);
 
-            $resultVersion=$next['version'];
+            $resultVersion=(int)$next['version'];
+            $summaryData=[
+                'feedback'=>$f,
+                'stage'=>(string)($next['stage'] ?? ''),
+                'version'=>$resultVersion,
+                'season'=>(int)($next['season'] ?? 1),
+                'round'=>(int)($next['round'] ?? 1),
+                'club'=>(string)($next['club'] ?? ''),
+                'play_mode'=>PlayMode::name($next),
+            ];
             unset($next,$audit,$f);
 
-            // F01: Persistência da resposta versionada
+            // F01: Persistência do recibo compacto versionado (contract_version=2, sem duplicação de game_state)
             if (self::$testPreResponseHook !== null) {
                 (self::$testPreResponseHook)($careerId, $key, $this->db);
             }
 
-            if ($hasUniverse) {
-                // Reuse o JSON normalizado pelo MySQL dentro da mesma transação.
-                $insert=$this->query(
-                    "INSERT INTO rumo10_f01_respostas (carreira_id, chave, command_uid, request_hash, versao_anterior, versao_resultante, contract_version, resposta_json, received_at_utc, persisted_at_utc)
-                     SELECT carreira_id, ?, ?, ?, ?, ?, 1,
-                            JSON_OBJECT('contract_version', 1, 'command_uid', ?, 'carreira_id', carreira_id, 'versao_anterior', CAST(? AS SIGNED), 'versao_resultante', CAST(? AS SIGNED), 'game_state', estado_json),
-                            ?, CURRENT_TIMESTAMP(6)
-                     FROM rumo10_universos WHERE carreira_id=?",
-                    [$key, $commandUid, $hash, $version, $resultVersion, $commandUid, $version, $resultVersion, $receivedAt, $careerId]
-                );
-                if ($insert->rowCount() !== 1) throw new RuntimeException('Universo ausente ao registrar a resposta F01.');
-                $persisted=$this->load($account);
-                $this->db->commit();
-                return $persisted;
-            }
-
             $persisted=$this->load($account);
-            $envelopeResposta=[
-                'contract_version'=>1,
-                'command_uid'=>$commandUid,
-                'carreira_id'=>$careerId,
-                'versao_anterior'=>$version,
-                'versao_resultante'=>$persisted['version'],
-                'game_state'=>$persisted,
-            ];
+            if ($persisted === null) {
+                throw new RuntimeException('Universo ausente ao registrar a resposta F01.');
+            }
+            $persistedVersion=(int)$persisted['version'];
+            $summaryData['version']=$persistedVersion;
+            $stateSha256=self::canonicalStateSha256($persisted);
+            $receiptJson=self::encodeCompactResponseReceipt(
+                $commandUid,
+                $careerId,
+                $key,
+                $action,
+                $hash,
+                $version,
+                $persistedVersion,
+                $stateSha256,
+                $receivedAt,
+                $summaryData
+            );
             $this->query(
                 'INSERT INTO rumo10_f01_respostas (carreira_id, chave, command_uid, request_hash, versao_anterior, versao_resultante, contract_version, resposta_json, received_at_utc, persisted_at_utc) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP(6))',
-                [$careerId, $key, $commandUid, $hash, $version, $persisted['version'], 1, json_encode($envelopeResposta, JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE), $receivedAt]
+                [$careerId, $key, $commandUid, $hash, $version, $persistedVersion, self::F01_RESPONSE_CONTRACT_VERSION, $receiptJson, $receivedAt]
             );
 
             $this->db->commit();return $persisted;
@@ -201,6 +238,142 @@ final class Repository {
             throw $e;
         }
     }
+    /**
+     * Hash SHA-256 determinístico do estado persistido carregado via load(), usado tanto na emissão
+     * quanto na verificação de replay idempotente do comando mais recente (contract_version=2).
+     */
+    public static function canonicalStateSha256(array $state): string {
+        return hash('sha256', json_encode($state, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_PRESERVE_ZERO_FRACTION));
+    }
+
+    /**
+     * Monta e serializa o recibo compacto versionado (contract_version=2) garantindo estritamente <= F01_RECEIPT_MAX_BYTES.
+     *
+     * @param array<string,mixed> $summary
+     */
+    public static function encodeCompactResponseReceipt(
+        string $commandUid,
+        int $careerId,
+        string $key,
+        string $action,
+        string $requestHash,
+        int $versaoAnterior,
+        int $versaoResultante,
+        string $stateSha256,
+        string $receivedAtUtc,
+        array $summary
+    ): string {
+        $safeAction = mb_strcut($action, 0, 64, 'UTF-8');
+        $envelope = [
+            'contract_version' => self::F01_RESPONSE_CONTRACT_VERSION,
+            'replay_mode' => self::F01_REPLAY_MODE_COMPACT,
+            'command_uid' => $commandUid,
+            'carreira_id' => $careerId,
+            'chave' => $key,
+            'action' => $safeAction,
+            'request_hash' => $requestHash,
+            'versao_anterior' => $versaoAnterior,
+            'versao_resultante' => $versaoResultante,
+            'state_sha256' => $stateSha256,
+            'received_at_utc' => $receivedAtUtc,
+            'command_summary' => $summary,
+        ];
+        $json = json_encode($envelope, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+        if (strlen($json) <= self::F01_RECEIPT_MAX_BYTES) {
+            return $json;
+        }
+        // Fallback 1: restringe command_summary à allowlist canônica com truncagem em bytes UTF-8.
+        $fb = is_array($summary['feedback'] ?? null) ? $summary['feedback'] : [];
+        $compactFb = ['truncated' => true];
+        if (isset($fb['title']) && is_string($fb['title'])) {
+            $compactFb['title'] = mb_strcut($fb['title'], 0, 120, 'UTF-8');
+        }
+        if (isset($fb['text']) && is_string($fb['text'])) {
+            $compactFb['text'] = mb_strcut($fb['text'], 0, 240, 'UTF-8');
+        }
+        if (isset($fb['class']) && is_string($fb['class'])) {
+            $compactFb['class'] = mb_strcut($fb['class'], 0, 32, 'UTF-8');
+        }
+        foreach (['chance', 'roll'] as $numKey) {
+            if (isset($fb[$numKey]) && (is_int($fb[$numKey]) || is_float($fb[$numKey]))) {
+                $compactFb[$numKey] = $fb[$numKey];
+            }
+        }
+        $envelope['command_summary'] = [
+            'feedback' => $compactFb,
+            'stage' => is_string($summary['stage'] ?? null) ? mb_strcut($summary['stage'], 0, 64, 'UTF-8') : '',
+            'version' => $versaoResultante,
+            'season' => isset($summary['season']) && is_numeric($summary['season']) ? (int)$summary['season'] : 1,
+            'round' => isset($summary['round']) && is_numeric($summary['round']) ? (int)$summary['round'] : 1,
+            'club' => is_string($summary['club'] ?? null) ? mb_strcut($summary['club'], 0, 120, 'UTF-8') : '',
+            'play_mode' => is_string($summary['play_mode'] ?? null) ? mb_strcut($summary['play_mode'], 0, 32, 'UTF-8') : 'normal',
+        ];
+        $json = json_encode($envelope, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+        if (strlen($json) <= self::F01_RECEIPT_MAX_BYTES) {
+            return $json;
+        }
+        // Fallback 2 (degrau mínimo matematicamente garantido <= F01_RECEIPT_MAX_BYTES)
+        $envelope['command_summary'] = [
+            'feedback' => ['truncated' => true],
+            'stage' => is_string($summary['stage'] ?? null) ? mb_strcut($summary['stage'], 0, 32, 'UTF-8') : '',
+            'version' => $versaoResultante,
+        ];
+        return json_encode($envelope, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+    }
+
+    /**
+     * Recupera os metadados e o resumo canônico de uma resposta F01 (compatível com v1 legado e v2 compacto)
+     * sem carregar blobs de game_state em memória.
+     *
+     * @return array<string,mixed>|null
+     */
+    public function findCommandResponse(int $careerId, string $key): ?array {
+        $row = $this->query(
+            'SELECT contract_version, command_uid, request_hash, versao_anterior, versao_resultante,
+                    JSON_UNQUOTE(JSON_EXTRACT(resposta_json, "$.replay_mode")) AS replay_mode,
+                    JSON_UNQUOTE(JSON_EXTRACT(resposta_json, "$.state_sha256")) AS state_sha256,
+                    COALESCE(JSON_EXTRACT(resposta_json, "$.command_summary.feedback"), JSON_EXTRACT(resposta_json, "$.game_state.feedback")) AS feedback_json,
+                    COALESCE(JSON_UNQUOTE(JSON_EXTRACT(resposta_json, "$.command_summary.stage")), JSON_UNQUOTE(JSON_EXTRACT(resposta_json, "$.game_state.stage"))) AS game_stage,
+                    COALESCE(JSON_EXTRACT(resposta_json, "$.command_summary.version"), JSON_EXTRACT(resposta_json, "$.game_state.version")) AS game_version,
+                    received_at_utc, persisted_at_utc
+             FROM rumo10_f01_respostas
+             WHERE carreira_id=? AND chave=?',
+            [$careerId, $key]
+        )->fetch();
+        if (!$row) {
+            return null;
+        }
+        $contractVersion = (int)$row['contract_version'];
+        $replayMode = ($row['replay_mode'] ?? null);
+        if (!is_string($replayMode) || $replayMode === '' || $replayMode === 'null') {
+            $replayMode = $contractVersion >= 2 ? self::F01_REPLAY_MODE_COMPACT : self::F01_REPLAY_MODE_LEGACY;
+        }
+        $stateSha = ($row['state_sha256'] ?? null);
+        if (!is_string($stateSha) || $stateSha === '' || $stateSha === 'null') {
+            $stateSha = null;
+        }
+        $out = [
+            'contract_version' => $contractVersion,
+            'replay_mode' => $replayMode,
+            'command_uid' => $row['command_uid'],
+            'request_hash' => $row['request_hash'],
+            'carreira_id' => $careerId,
+            'versao_anterior' => (int)$row['versao_anterior'],
+            'versao_resultante' => (int)$row['versao_resultante'],
+            'received_at_utc' => $row['received_at_utc'],
+            'persisted_at_utc' => $row['persisted_at_utc'],
+            'command_summary' => [
+                'feedback' => json_decode((string)($row['feedback_json'] ?? 'null'), true, 512, JSON_THROW_ON_ERROR),
+                'stage' => ($row['game_stage'] === 'null' || $row['game_stage'] === null) ? null : $row['game_stage'],
+                'version' => json_decode((string)($row['game_version'] ?? 'null'), true, 512, JSON_THROW_ON_ERROR),
+            ],
+        ];
+        if ($stateSha !== null) {
+            $out['state_sha256'] = $stateSha;
+        }
+        return $out;
+    }
+
     private function save(array $g): bool {
         $id=$g['id'];
         $this->query('UPDATE rumo10_carreiras SET idade=?,temporada=?,rodada=?,etapa=?,clube=?,tier=?,handicap=?,versao=?,feedback_json=? WHERE id=?',[$g['age'],$g['season'],$g['round'],$g['stage'],$g['club'],$g['tier'],$g['handicap'],$g['version'],json_encode($g['feedback'],JSON_THROW_ON_ERROR|JSON_UNESCAPED_UNICODE),$id]);
