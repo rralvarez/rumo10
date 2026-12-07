@@ -1042,7 +1042,7 @@ try {
     $respJson = json_decode($resRespOriginal['body'], true);
     
     $isOriginalPreserved = ($resRespOriginal['code'] === 200 && 
-                            ($respJson['contract_version'] ?? 0) === 1 && 
+                            ($respJson['contract_version'] ?? 0) === Repository::F01_RESPONSE_CONTRACT_VERSION && 
                             CanonicalIdentity::isValidUuid($respJson['command_uid'] ?? '') && 
                             $respJson['versao_anterior'] === $c1Ver);
 

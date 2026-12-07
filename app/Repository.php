@@ -4,6 +4,7 @@ final class Repository {
     /** Versão vigente do contrato de recibo/replay em rumo10_f01_respostas (R10-DB-CAP-002). */
     public const F01_RESPONSE_CONTRACT_VERSION = 2;
     public const F01_REPLAY_MODE_COMPACT = 'compact_receipt';
+    public const F01_REPLAY_MODE_MIGRATED = 'compact_receipt_migrated';
     public const F01_REPLAY_MODE_LEGACY = 'legacy_full_snapshot';
     /** Orçamento máximo por recibo compacto serializado (4 KiB), evitando amplificação de armazenamento. */
     public const F01_RECEIPT_MAX_BYTES = 4096;
@@ -113,11 +114,23 @@ final class Repository {
                     return $confirmed;
                 }
                 // Contrato compacto (v2+): retorna o estado atual somente se ainda corresponder exatamente
-                // à versão resultante e ao state_sha256 do recibo; jamais mascara estado divergente ou mais recente.
+                // à versão resultante E possuir state_sha256 válido (64 hex) coincidente com o estado atual;
+                // nunca aceita hash ausente, vazio ou inválido como prova de equivalência (R10-DB-CAP-002-R1).
                 $current=$this->load($account,true);
                 if($current!==null && (int)($current['version'] ?? -1)===$resultVer) {
-                    $expectedSha=isset($respEnvelope['state_sha256']) && is_string($respEnvelope['state_sha256']) ? $respEnvelope['state_sha256'] : '';
-                    if($expectedSha==='' || hash_equals($expectedSha,self::canonicalStateSha256($current))) {
+                    $replayMode=is_string($respEnvelope['replay_mode'] ?? null) ? $respEnvelope['replay_mode'] : '';
+                    $expectedSha=is_string($respEnvelope['state_sha256'] ?? null) ? $respEnvelope['state_sha256'] : '';
+                    if($replayMode===self::F01_REPLAY_MODE_MIGRATED) {
+                        throw new InvalidArgumentException(
+                            "Recibo histórico migrado (v{$resultVer}) sem replay integral. A ação não foi reexecutada; consulte /api/v1/command/response para o resumo histórico."
+                        );
+                    }
+                    if(preg_match('/^[a-f0-9]{64}$/',$expectedSha)!==1) {
+                        throw new InvalidArgumentException(
+                            "Recibo F01 (v{$resultVer}) sem state_sha256 válido para comprovar equivalência do estado atual. A ação não foi reexecutada; consulte /api/v1/command/response para o recibo histórico."
+                        );
+                    }
+                    if(hash_equals($expectedSha,self::canonicalStateSha256($current))) {
                         $this->db->commit();
                         return $current;
                     }

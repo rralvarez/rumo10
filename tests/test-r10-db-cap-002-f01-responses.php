@@ -499,6 +499,197 @@ try {
         $shaDivergenceBlocked = str_contains($e->getMessage(), 'diverge do hash registrado');
     }
     capCheck($shaDivergenceBlocked, '10.2: Replay v2 na mesma versão recusa retornar estado se state_sha256 divergir');
+
+    // =========================================================================
+    // 11. R10-DB-CAP-002-R1 §1: Replay seguro (hash ausente, vazio, inválido, migrado, legítimo)
+    // =========================================================================
+    $pdo->exec("INSERT INTO rumo10_contas (email, senha_hash) VALUES ('cap002-r1@test.local', 'hash-test')");
+    $accR1 = (int)$pdo->lastInsertId();
+    $carR1 = Game::create('Replay R1', 'São Paulo', 'SP', 'volante', 'São Caetano-SP', 'normal');
+    $carR1['stage'] = 'treino';
+    $repo->create($accR1, $carR1, false);
+    $lr1 = $repo->load($accR1);
+    $cidR1 = (int)$lr1['id'];
+    $vr1 = (int)$lr1['version'];
+
+    $kR1Legit = hash('sha256', 'r1-legit');
+    $resR1 = $repo->command($accR1, 'choice', ['option' => 0], $kR1Legit, $vr1);
+    $vr1After = (int)$resR1['version'];
+    // 11.4 Correspondência legítima (mesma versão + state_sha256 válido e coincidente)
+    $resR1Replay = $repo->command($accR1, 'choice', ['option' => 0], $kR1Legit, $vr1);
+    capCheck((int)$resR1Replay['version'] === $vr1After, '11.1: Replay v2 com state_sha256 legítimo e coincidente retorna estado exato');
+
+    $r1ReqHash = hash('sha256', json_encode(['choice', ['option' => 0]], JSON_THROW_ON_ERROR));
+    $insertSyntheticV2 = static function (string $k, array $env) use ($repo, $cidR1, $r1ReqHash, $vr1, $vr1After): void {
+        $repo->query(
+            'INSERT INTO rumo10_f01_respostas (carreira_id, chave, command_uid, request_hash, versao_anterior, versao_resultante, contract_version, resposta_json, received_at_utc, persisted_at_utc) VALUES (?, ?, ?, ?, ?, ?, 2, ?, CURRENT_TIMESTAMP(6), CURRENT_TIMESTAMP(6))',
+            [$cidR1, $k, CanonicalIdentity::uuidV4(), $r1ReqHash, $vr1, $vr1After, json_encode($env, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE)]
+        );
+    };
+
+    // 11.2 Hash ausente
+    $kAbsent = hash('sha256', 'r1-absent-sha');
+    $insertSyntheticV2($kAbsent, ['contract_version' => 2, 'replay_mode' => 'compact_receipt', 'command_summary' => ['stage' => 'treino', 'version' => $vr1After]]);
+    $absentBlocked = false;
+    try { $repo->command($accR1, 'choice', ['option' => 0], $kAbsent, $vr1); }
+    catch (InvalidArgumentException $e) { $absentBlocked = str_contains($e->getMessage(), 'sem state_sha256 válido'); }
+    capCheck($absentBlocked, '11.2: Replay v2 recusa state_sha256 ausente mesmo na mesma versão');
+
+    // 11.3 Hash vazio ou inválido (não 64-hex)
+    $kEmpty = hash('sha256', 'r1-empty-sha');
+    $insertSyntheticV2($kEmpty, ['contract_version' => 2, 'replay_mode' => 'compact_receipt', 'state_sha256' => '', 'command_summary' => ['stage' => 'treino', 'version' => $vr1After]]);
+    $kInvalid = hash('sha256', 'r1-invalid-sha');
+    $insertSyntheticV2($kInvalid, ['contract_version' => 2, 'replay_mode' => 'compact_receipt', 'state_sha256' => 'NOT_A_VALID_SHA256', 'command_summary' => ['stage' => 'treino', 'version' => $vr1After]]);
+    $emptyBlocked = false;
+    try { $repo->command($accR1, 'choice', ['option' => 0], $kEmpty, $vr1); }
+    catch (InvalidArgumentException $e) { $emptyBlocked = str_contains($e->getMessage(), 'sem state_sha256 válido'); }
+    $invalidBlocked = false;
+    try { $repo->command($accR1, 'choice', ['option' => 0], $kInvalid, $vr1); }
+    catch (InvalidArgumentException $e) { $invalidBlocked = str_contains($e->getMessage(), 'sem state_sha256 válido'); }
+    capCheck($emptyBlocked && $invalidBlocked, '11.3: Replay v2 recusa state_sha256 vazio ou inválido (não 64-hex)');
+
+    // 11.4 Recibo histórico migrado (CAP-003) sem replay integral
+    $kMigrated = hash('sha256', 'r1-migrated');
+    $insertSyntheticV2($kMigrated, ['contract_version' => 2, 'replay_mode' => Repository::F01_REPLAY_MODE_MIGRATED, 'command_summary' => ['stage' => 'treino', 'version' => $vr1After, 'feedback' => ['title' => 'Migrado CAP-003']]]);
+    $migratedBlocked = false;
+    try { $repo->command($accR1, 'choice', ['option' => 0], $kMigrated, $vr1); }
+    catch (InvalidArgumentException $e) { $migratedBlocked = str_contains($e->getMessage(), 'Recibo histórico migrado'); }
+    $migApi = $repo->findCommandResponse($cidR1, $kMigrated);
+    capCheck(
+        $migratedBlocked && is_array($migApi) && ($migApi['replay_mode'] ?? '') === Repository::F01_REPLAY_MODE_MIGRATED && ($migApi['command_summary']['feedback']['title'] ?? '') === 'Migrado CAP-003',
+        '11.4: Recibo histórico migrado (compact_receipt_migrated) recusa replay integral e preserva resumo em /api/v1/command/response'
+    );
+
+    // =========================================================================
+    // 12. R10-DB-CAP-002-R1 §2: Procedimento CAP-003 validado em MySQL real + DatabaseSchemaValidator G3
+    // =========================================================================
+    // Registrar migrations 006..009 para validação integral do DatabaseSchemaValidator
+    $pdo->exec("INSERT IGNORE INTO rumo10_migrations (version) VALUES ('006'),('006-seed'),('007'),('008'),('009')");
+    // Inserir 20 linhas legadas v1 volumosas (~120 KiB cada) para simular amplificação real
+    $bigUniverseJson = (string)$pdo->query("SELECT estado_json FROM rumo10_universos WHERE carreira_id = {$benchCareerId}")->fetchColumn();
+    $insV1 = $pdo->prepare(
+        'INSERT INTO rumo10_f01_respostas (carreira_id, chave, command_uid, request_hash, versao_anterior, versao_resultante, contract_version, resposta_json, received_at_utc, persisted_at_utc) VALUES (?, ?, ?, ?, ?, ?, 1, ?, CURRENT_TIMESTAMP(6), CURRENT_TIMESTAMP(6))'
+    );
+    $v1MigratedKeys = [];
+    for ($j = 1; $j <= 20; $j++) {
+        $kv1 = hash('sha256', "cap003-v1-{$j}");
+        $v1MigratedKeys[] = $kv1;
+        $u1 = CanonicalIdentity::uuidV4();
+        $envV1 = json_encode([
+            'contract_version' => 1,
+            'command_uid' => $u1,
+            'carreira_id' => $benchCareerId,
+            'versao_anterior' => 5000 + $j,
+            'versao_resultante' => 5001 + $j,
+            'game_state' => json_decode($bigUniverseJson, true, 512, JSON_THROW_ON_ERROR),
+        ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+        $insV1->execute([$benchCareerId, $kv1, $u1, hash('sha256', "req-v1-{$j}"), 5000 + $j, 5001 + $j, $envV1]);
+    }
+    $pdo->query('ANALYZE TABLE rumo10_f01_respostas')->fetchAll();
+    $filePerTable = (int)$pdo->query('SELECT @@innodb_file_per_table')->fetchColumn();
+    $origTotalRows = (int)$pdo->query('SELECT COUNT(*) FROM rumo10_f01_respostas')->fetchColumn();
+    $origTableBytes = (int)$pdo->query("SELECT DATA_LENGTH + INDEX_LENGTH FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'rumo10_f01_respostas'")->fetchColumn();
+
+    // Criar tabela compacta preservando PRIMARY KEY e UNIQUE KEY uk_f01_respostas_command
+    $pdo->exec("
+        CREATE TABLE rumo10_f01_respostas_new (
+            carreira_id BIGINT UNSIGNED NOT NULL,
+            chave CHAR(64) NOT NULL,
+            command_uid CHAR(36) NOT NULL,
+            request_hash CHAR(64) NOT NULL,
+            versao_anterior INT NOT NULL,
+            versao_resultante INT NOT NULL,
+            contract_version INT UNSIGNED NOT NULL DEFAULT 1,
+            resposta_json JSON NOT NULL,
+            received_at_utc TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+            persisted_at_utc TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+            PRIMARY KEY (carreira_id, chave),
+            UNIQUE KEY uk_f01_respostas_command (command_uid),
+            CONSTRAINT fk_f01_respostas_carreira_cap003 FOREIGN KEY (carreira_id)
+                REFERENCES rumo10_carreiras(id) ON DELETE CASCADE
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    ");
+
+    // Transferir linhas v2 intactas e converter legadas v1 -> v2 (compact_receipt_migrated, sem game_state)
+    $pdo->exec("
+        INSERT INTO rumo10_f01_respostas_new
+            (carreira_id, chave, command_uid, request_hash, versao_anterior, versao_resultante, contract_version, resposta_json, received_at_utc, persisted_at_utc)
+        SELECT carreira_id, chave, command_uid, request_hash, versao_anterior, versao_resultante, contract_version, resposta_json, received_at_utc, persisted_at_utc
+        FROM rumo10_f01_respostas
+        WHERE contract_version >= 2
+    ");
+    $pdo->exec("
+        INSERT INTO rumo10_f01_respostas_new
+            (carreira_id, chave, command_uid, request_hash, versao_anterior, versao_resultante, contract_version, resposta_json, received_at_utc, persisted_at_utc)
+        SELECT carreira_id, chave, command_uid, request_hash, versao_anterior, versao_resultante, 2,
+               JSON_OBJECT(
+                   'contract_version', 2,
+                   'replay_mode', 'compact_receipt_migrated',
+                   'command_uid', command_uid,
+                   'carreira_id', carreira_id,
+                   'chave', chave,
+                   'request_hash', request_hash,
+                   'versao_anterior', versao_anterior,
+                   'versao_resultante', versao_resultante,
+                   'received_at_utc', DATE_FORMAT(received_at_utc, '%Y-%m-%d %H:%i:%s.%f'),
+                   'command_summary', JSON_OBJECT(
+                       'feedback', JSON_EXTRACT(resposta_json, '$.game_state.feedback'),
+                       'stage', JSON_UNQUOTE(JSON_EXTRACT(resposta_json, '$.game_state.stage')),
+                       'version', JSON_EXTRACT(resposta_json, '$.game_state.version')
+                   )
+               ),
+               received_at_utc, persisted_at_utc
+        FROM rumo10_f01_respostas
+        WHERE contract_version = 1
+    ");
+
+    $pdo->query('ANALYZE TABLE rumo10_f01_respostas_new')->fetchAll();
+    $newTotalRows = (int)$pdo->query('SELECT COUNT(*) FROM rumo10_f01_respostas_new')->fetchColumn();
+    $missingUids = (int)$pdo->query('SELECT COUNT(*) FROM rumo10_f01_respostas o LEFT JOIN rumo10_f01_respostas_new n ON n.command_uid = o.command_uid WHERE n.command_uid IS NULL')->fetchColumn();
+    $maxNewBytes = (int)$pdo->query('SELECT MAX(OCTET_LENGTH(resposta_json)) FROM rumo10_f01_respostas_new')->fetchColumn();
+    $newTableBytes = (int)$pdo->query("SELECT DATA_LENGTH + INDEX_LENGTH FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'rumo10_f01_respostas_new'")->fetchColumn();
+
+    echo sprintf(
+        "CAP-003 MYSQL REAL: innodb_file_per_table=%d | rows=%d/%d | orig_table=%.2f MiB -> new_table=%.2f MiB | max_row=%d B\n",
+        $filePerTable,
+        $newTotalRows,
+        $origTotalRows,
+        $origTableBytes / 1048576.0,
+        $newTableBytes / 1048576.0,
+        $maxNewBytes
+    );
+    capCheck(
+        $newTotalRows === $origTotalRows && $missingUids === 0 && $maxNewBytes <= Repository::F01_RECEIPT_MAX_BYTES && $newTableBytes < $origTableBytes,
+        '12.1: CAP-003 converte legadas v1 -> v2 preservando 100% dos registros/UIDs e reduzindo espaço transitório'
+    );
+
+    // Troca atômica + teste de reversão ANTES do DROP TABLE + reaplicação + DROP + restauração do nome da FK
+    $pdo->exec('RENAME TABLE rumo10_f01_respostas TO rumo10_f01_respostas_old, rumo10_f01_respostas_new TO rumo10_f01_respostas');
+    // Reversão atômica antes do DROP
+    $pdo->exec('RENAME TABLE rumo10_f01_respostas TO rumo10_f01_respostas_failed, rumo10_f01_respostas_old TO rumo10_f01_respostas');
+    $revertedV1Count = (int)$pdo->query('SELECT COUNT(*) FROM rumo10_f01_respostas WHERE contract_version = 1')->fetchColumn();
+    capCheck($revertedV1Count >= 20, '12.2: Reversão atômica antes do DROP restaura integralmente a tabela original');
+
+    // Reaplicar troca definitiva, remover _old e restaurar nome canônico da FK
+    $pdo->exec('RENAME TABLE rumo10_f01_respostas TO rumo10_f01_respostas_old, rumo10_f01_respostas_failed TO rumo10_f01_respostas');
+    $pdo->exec('DROP TABLE rumo10_f01_respostas_old');
+    $pdo->exec('ALTER TABLE rumo10_f01_respostas DROP FOREIGN KEY fk_f01_respostas_carreira_cap003, ADD CONSTRAINT fk_f01_respostas_carreira FOREIGN KEY (carreira_id) REFERENCES rumo10_carreiras(id) ON DELETE CASCADE');
+
+    // Validar compatibilidade real com DatabaseSchemaValidator do Publisher G3
+    require_once dirname(__DIR__) . '/publisher/lib/DatabaseSchemaValidator.php';
+    $schemaReport = \Rumo\Publisher\DatabaseSchemaValidator::validate($pdo, null, ['009']);
+    $ukExists = (int)$pdo->query("SELECT COUNT(*) FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'rumo10_f01_respostas' AND INDEX_NAME = 'uk_f01_respostas_command'")->fetchColumn();
+    $fkExists = (int)$pdo->query("SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'rumo10_f01_respostas' AND CONSTRAINT_NAME = 'fk_f01_respostas_carreira' AND CONSTRAINT_TYPE = 'FOREIGN KEY'")->fetchColumn();
+    $migratedSample = $repo->findCommandResponse($benchCareerId, $v1MigratedKeys[0]);
+    capCheck(
+        ($schemaReport['ok'] ?? false) === true
+        && (int)($schemaReport['table_count'] ?? 0) === (int)($schemaReport['expected_table_count'] ?? -1)
+        && $ukExists > 0
+        && $fkExists > 0
+        && is_array($migratedSample)
+        && ($migratedSample['replay_mode'] ?? '') === Repository::F01_REPLAY_MODE_MIGRATED,
+        '12.3: Pós-troca CAP-003 passa integralmente no DatabaseSchemaValidator G3 (uk_f01_respostas_command + fk_f01_respostas_carreira)'
+    );
 } finally {
     Repository::$testPostProcessHook = null;
     Repository::$testPreResponseHook = null;
